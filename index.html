@@ -1324,7 +1324,7 @@ for (let bi = 0; bi < D.b.length; bi++) {
     addWallsTex(gbuf('a' + arch + 'f'), pts, base, top, m.fw, vrep, cTex, id, base, (i) => fe[i]);
     addWallsTex(gw, pts, base, top, m.sw, vrep, cTex, id, base, (i) => !fe[i]);
   } else addWalls(gw, pts, base, top, S.cw, S.fh, cWall, id, base);
-  let roofH = 0;
+  let roofH = 0, flatRoof = false, roofPoly = null, roofArea = 0;
   if (land === 'речной_вокзал') {
     addCap(grf, pts, top, col('#cfd4d8'), id, base);
     addBox(grf, mcx, top, mcz, W * 0.6, 1.2, Dp * 0.5, rot, col('#e5e7eb'), id, base);
@@ -1354,6 +1354,7 @@ for (let bi = 0; bi < D.b.length; bi++) {
     const kx = clamp(1 - 2 * ins / Math.max(W, 1), 0.2, 0.92), kz = clamp(1 - 2 * ins / Math.max(Dp, 1), 0.2, 0.92);
     const up = pts.map(([x, z]) => { const a = (x - mcx) * ca + (z - mcz) * sa, b = -(x - mcx) * sa + (z - mcz) * ca; return [mcx + a * kx * ca - b * kz * sa, mcz + a * kx * sa + b * kz * ca]; });
     const lo = pts.map(([x, z]) => { const dx = x - mcx, dz = z - mcz, L = Math.hypot(dx, dz) || 1; return [x + dx / L * 0.35, z + dz / L * 0.35]; });
+    if (style === 'hist') { roofPoly = up; roofArea = area * kx * kz; } // у мансарды плоский верх — на него тоже можно ставить
     for (let i = 0; i < pts.length; i++) {
       const j = (i + 1) % pts.length;
       const A = [lo[i][0], top, lo[i][1]], B = [lo[j][0], top, lo[j][1]], C = [up[j][0], top + roofH, up[j][1]], Dd = [up[i][0], top + roofH, up[i][1]];
@@ -1399,11 +1400,12 @@ for (let bi = 0; bi < D.b.length; bi++) {
       }
     }
   } else {
-    addCap(grf, pts, top, cRoof, id, base);
+    addCap(grf, pts, top, cRoof, id, base); flatRoof = true; roofPoly = pts; roofArea = area;
     // парапет и технические надстройки
     if (W > 10 && Dp > 8) addBox(grf, mcx, top, mcz, Math.min(8, W * 0.3), style === 'tower' ? 4 : 2.5, Math.min(6, Dp * 0.3), rot, col('#6b7280'), id, base);
   }
-  const rec = { idx: bi, style, x: mcx, z: mcz, y0: base, h: H + roofH, top: top + roofH, w: W, d: Dp, rot, rad: Math.hypot(W, Dp) / 2, pts, area, floors: Math.max(1, Math.round(levels)), wallHex };
+  const rec = { idx: bi, style, x: mcx, z: mcz, y0: base, h: H + roofH, top: top + roofH, w: W, d: Dp, rot, rad: Math.hypot(W, Dp) / 2, pts, area, floors: Math.max(1, Math.round(levels)), wallHex,
+    flat: !!roofPoly && roofArea >= 45 && H >= 6, roofPts: roofPoly, tech: !flatRoof ? null : W > 10 && Dp > 8 ? [Math.min(8, W * 0.3) / 2 + 1.5, (style === 'tower' ? 4 : 2.5), Math.min(6, Dp * 0.3) / 2 + 1.5] : null, ca, sa };
   allB.push(rec);
   if (play) {
     const nm = name || (arch ? ARCH_NAME[arch] : style === 'hist' ? (levels >= 4 ? 'Доходный дом' : 'Купеческий дом') : S.name);
@@ -2404,7 +2406,7 @@ function refreshRanges() {
   for (const o of unitObjs) {
     const s = UNITS[o.data.type];
     if (!s.range) continue;
-    if (showRanges && !o.rr) { o.rr = rangeRing(s.range, s.color, true); scene.add(o.rr); }
+    if (showRanges && !o.rr) { o.rr = rangeRing(rangeOf(o), s.color, true); scene.add(o.rr); }
     if (!showRanges && o.rr) { scene.remove(o.rr); o.rr = null; }
     if (o.rr) o.rr.position.set(o.mesh.position.x, o.mesh.position.y + 1, o.mesh.position.z);
   }
@@ -2415,9 +2417,13 @@ function setShowRanges(v) {
   try { localStorage.setItem('kyiv_ranges', v ? '1' : '0'); } catch (_) {}
 }
 const unitObjs = [];
+// установка на плоской крыше: видит дальше (+15 % радиуса), но погибает вместе с домом
+const ROOF_BONUS = 1.15;
+const rangeOf = (o) => (UNITS[o.data ? o.data.type : o.type].range || 0) * ((o.data ? o.data.ry : o.ry) ? ROOF_BONUS : 1);
 function spawnUnit(u) {
+  if (u.ry && u.rb != null) { const hb = buildings.find((b) => b.id === u.rb); if (!hb || hb.hp <= 0) { const k = state.units.indexOf(u); if (k >= 0) state.units.splice(k, 1); return null; } }
   const mesh = makeUnitMesh(u.type);
-  mesh.position.set(u.x, terrainH(u.x, u.z) + 0.6, u.z);
+  mesh.position.set(u.x, u.ry ? u.ry + 0.3 : terrainH(u.x, u.z) + 0.6, u.z);
   mesh.rotation.y = u.rot || 0;
   scene.add(mesh);
   const o = { data: u, mesh, cd: 0, target: null, ammo: UNITS[u.type].mag || 0, reload: 0 };
@@ -3037,7 +3043,7 @@ function hitBuilding(b, dmg, pos, quiet) {
   floatText(pos, `-${dmg}`, '#ef4444');
   if (nightStats) nightStats.hits++;
   state.mood = clamp(state.mood - 2, 0, 100);
-  if (b.hp <= 0) { state.mood = clamp(state.mood - 4, 0, 100); if (nightStats) nightStats.destroyed++; b.burning = state.phase === 'night' || Math.random() < 0.5; }
+  if (b.hp <= 0) { state.mood = clamp(state.mood - 4, 0, 100); if (nightStats) nightStats.destroyed++; b.burning = state.phase === 'night' || Math.random() < 0.5; dropRoofUnits(b); }
   else if (b.hp < b.maxHp * 0.75 && Math.random() < 0.75) b.burning = true;
   applyBuildingLook(b);
   dispatchEmergency(b);
@@ -3543,7 +3549,7 @@ function drawMinimap() {
   }
   if (showRanges) for (const u of unitObjs) {
     const s = UNITS[u.data.type]; if (!s.range) continue;
-    const [x, y] = w2m(u.mesh.position.x, u.mesh.position.z), rr = s.range / (2 * MM_R) * mm.width;
+    const [x, y] = w2m(u.mesh.position.x, u.mesh.position.z), rr = rangeOf(u) / (2 * MM_R) * mm.width;
     mg.strokeStyle = '#' + s.color.toString(16).padStart(6, '0'); mg.lineWidth = 1.5; mg.globalAlpha = 0.85;
     mg.beginPath(); mg.arc(x, y, rr, 0, 7); mg.stroke(); mg.globalAlpha = 1;
   }
@@ -3622,15 +3628,38 @@ function startPlacing(id) {
   scene.add(ghost);
   if (UNITS[id].range) { ghostRing = rangeRing(UNITS[id].range, 0x22c55e); scene.add(ghostRing); }
   ghost.visible = false; if (ghostRing) ghostRing.visible = false;
-  banner('Нажмите на свободное место в Подоле', 0, true);
+  banner('Нажмите на свободное место в Подоле или на плоскую крышу дома', 0, true);
   renderShop();
 }
 function cancelPlacing() {
   if (ghost) scene.remove(ghost); if (ghostRing) scene.remove(ghostRing);
   ghost = ghostRing = null; placing = null; hideBanner(); renderShop();
 }
+// куда ставим: плоская крыша под пальцем/курсором или земля
+function pickPlace(sx, sy) {
+  rc.setFromCamera(new THREE.Vector2(sx / innerWidth * 2 - 1, -(sy / innerHeight) * 2 + 1), camera);
+  const hits = rc.intersectObjects(buildingMeshes, false);
+  for (const h of hits) {
+    const b = buildingFromHit(h);
+    if (!b) break;
+    if (b.flat && b.hp > 0 && Math.abs(h.point.y - b.top) < 0.8) { const p = h.point.clone(); p.y = b.top; p.roof = b; return p; }
+    break; // попали в стену или скатную крышу — ставить на неё нельзя
+  }
+  return screenToGround(sx, sy);
+}
+function roofProblem(p, type) {
+  const b = p.roof;
+  if (type === 'mobile') return 'Мобгруппа — машина, ей место на земле';
+  if (type === 'shelter') return 'Укрытие — в подвале, не на крыше';
+  if (!b.flat || b.hp <= 0) return 'Крыша скатная или дом разрушен';
+  if (!pip(b.roofPts, p.x, p.z) || polyDist(b.roofPts, p.x, p.z) < 1.6) return 'Слишком близко к краю крыши';
+  if (b.tech) { const dx = p.x - b.x, dz = p.z - b.z, a = dx * b.ca + dz * b.sa, c = -dx * b.sa + dz * b.ca; if (Math.abs(a) < b.tech[0] && Math.abs(c) < b.tech[2]) return 'Здесь техническая надстройка'; }
+  for (const u of unitObjs) if (Math.hypot(u.mesh.position.x - p.x, u.mesh.position.z - p.z) < 8) return 'Рядом уже стоит установка';
+  return null;
+}
 function canPlaceAt(p) {
   if (!p) return false;
+  if (p.roof) return !roofProblem(p, placing);
   if (!inPodil(p.x, p.z, -12) || inWater(p.x, p.z)) return false;
   if (overlapsBuilding(p.x, p.z, 5)) return false;
   for (const u of unitObjs) if (Math.hypot(u.mesh.position.x - p.x, u.mesh.position.z - p.z) < 14) return false;
@@ -3638,17 +3667,32 @@ function canPlaceAt(p) {
 }
 function placeAt(p) {
   const s = UNITS[placing];
-  if (!canPlaceAt(p)) { banner('Здесь нельзя: дом, вода или вне района', 1.5); return; }
+  if (!canPlaceAt(p)) { banner(p && p.roof ? '⛔ ' + roofProblem(p, placing) : 'Здесь нельзя: дом со скатной крышей, вода или вне района', 1.8); return; }
   if (state.money < V5.giftCost(placing, s.cost)) { cancelPlacing(); return; }
   if (!V5.useGift(placing)) state.money -= s.cost;
-  const u = { type: placing, x: Math.round(p.x), z: Math.round(p.z), rot: cam.yaw, level: 1 };
+  const u = { type: placing, x: Math.round(p.x * 2) / 2, z: Math.round(p.z * 2) / 2, rot: cam.yaw, level: 1 };
+  if (p.roof) { u.ry = Math.round(p.roof.top * 100) / 100; u.rb = p.roof.id; }
   if (u.type === 'mobile') V5.ensureCrew(u);
   state.units.push(u);
   spawnUnit(u);
-  explosion(new THREE.Vector3(p.x, 2, p.z), 6, 0x22c55e);
+  explosion(new THREE.Vector3(p.x, (u.ry || 0) + 2, p.z), 6, 0x22c55e);
+  if (p.roof) floatText(new THREE.Vector3(p.x, u.ry + 6, p.z), '🏢 На крыше: радиус +15 %', '#86efac');
   sfx('buy'); haptic('light');
   save();
   if (state.money < V5.giftCost(placing, s.cost)) cancelPlacing(); else renderShop();
+}
+// дом рухнул — установки на его крыше гибнут вместе с ним
+function dropRoofUnits(b) {
+  for (const o of unitObjs.slice()) {
+    if (o.data.rb !== b.id) continue;
+    if (control === o) releaseControl();
+    if (selected && selected.kind === 'unit' && selected.obj === o) closeCard();
+    explosion(o.mesh.position.clone(), 8, 0xf97316);
+    scene.remove(o.mesh); if (o.rr) scene.remove(o.rr); if (o.tag) o.tag.remove(); if (o.rangeMesh) scene.remove(o.rangeMesh);
+    unitObjs.splice(unitObjs.indexOf(o), 1);
+    const k = state.units.indexOf(o.data); if (k >= 0) state.units.splice(k, 1);
+    floatText(new THREE.Vector3(o.mesh.position.x, o.mesh.position.y + 6, o.mesh.position.z), `💥 ${UNITS[o.data.type].name} рухнула с крыши`, '#fca5a5');
+  }
 }
 function repairCost(b) { return b.hp <= 0 ? Math.round(b.tax * 14) : Math.round((b.maxHp - b.hp) * 1.2); }
 function repairAllCost() { return buildings.filter((b) => b.hp > 0 && b.hp < b.maxHp).reduce((s, b) => s + repairCost(b), 0); }
@@ -3681,9 +3725,9 @@ function selectUnit(o) {
   selected = { kind: 'unit', obj: o };
   const s = UNITS[o.data.type];
   o.mesh.userData.ring.material.opacity = 0.9;
-  if (s.range) { o.rangeMesh = rangeRing(s.range, 0x38bdf8); o.rangeMesh.position.set(o.mesh.position.x, 1, o.mesh.position.z); scene.add(o.rangeMesh); }
+  if (s.range) { o.rangeMesh = rangeRing(rangeOf(o), 0x38bdf8); o.rangeMesh.position.set(o.mesh.position.x, 1, o.mesh.position.z); scene.add(o.rangeMesh); }
   const lvl = o.data.level || 1;
-  const desc = [s.desc, `Уровень ${lvl}`, s.dmg ? `Урон ${Math.round(s.dmg * levelMul(o))}` : '', s.range ? `Радиус ${s.range} м` : '', s.mag ? (o.reload > 0 ? `⏳ перезарядка ${Math.ceil(o.reload)} с` : `Боезапас ${o.ammo}/${s.mag}`) + ` · перезарядка ${s.reload} с` : ''].filter(Boolean).join(' · ') + V5.crewDesc(o);
+  const desc = [s.desc, `Уровень ${lvl}`, s.dmg ? `Урон ${Math.round(s.dmg * levelMul(o))}` : '', s.range ? `Радиус ${Math.round(rangeOf(o))} м` + (o.data.ry ? ' (на крыше, +15 %)' : '') : '', s.mag ? (o.reload > 0 ? `⏳ перезарядка ${Math.ceil(o.reload)} с` : `Боезапас ${o.ammo}/${s.mag}`) + ` · перезарядка ${s.reload} с` : ''].filter(Boolean).join(' · ') + V5.crewDesc(o);
   const btns = [];
   if (o.data.type === 'mobile') btns.push(['🎮 Сесть за пулемёт', () => takeControl(o)]);
   if (s.dmg) { const opts = prioOptions(o.data.type); if (opts.length > 1) btns.push([`🎯 Цели: ${prioOf(o).name}`, () => { const i = opts.indexOf(prioOf(o)); o.data.prio = opts[(i + 1) % opts.length].id; save(); selectUnit(o); }]); }
@@ -3955,14 +3999,19 @@ if ($('radBtn')) $('radBtn').onclick = () => setShowRanges(!showRanges);
 if ($('musicBtn')) $('musicBtn').onclick = () => setMusic(!musicOn);
 
 function moveGhost(sx, sy) {
-  const p = screenToGround(sx, sy);
+  const p = pickPlace(sx, sy);
   if (!ghost || !p) return;
-  ghost.visible = true; ghost.position.set(p.x, terrainH(p.x, p.z) + 0.6, p.z); ghost.rotation.y = cam.yaw;
-  if (ghostRing) { ghostRing.visible = true; ghostRing.position.set(p.x, 1, p.z); ghostRing.material.color.set(canPlaceAt(p) ? 0x22c55e : 0xef4444); }
+  const ok = canPlaceAt(p), gy = p.roof ? p.roof.top + 0.3 : terrainH(p.x, p.z) + 0.6;
+  ghost.visible = true; ghost.position.set(p.x, gy, p.z); ghost.rotation.y = cam.yaw;
+  ghost.traverse((o) => { if (o.isMesh && o.material.color && o.userData.c0 === undefined) o.userData.c0 = o.material.color.getHex(); if (o.isMesh && o.userData.c0 !== undefined) o.material.color.setHex(ok ? o.userData.c0 : 0xef4444); });
+  if (ghostRing) {
+    const r = UNITS[placing].range * (p.roof && ok ? ROOF_BONUS : 1);
+    ghostRing.visible = true; ghostRing.position.set(p.x, gy + 0.6, p.z); ghostRing.scale.setScalar(r / UNITS[placing].range); ghostRing.material.color.set(ok ? 0x22c55e : 0xef4444);
+  }
 }
 function onTap(sx, sy) {
   if (state.over) return;
-  if (placing) { moveGhost(sx, sy); placeAt(screenToGround(sx, sy)); return; }
+  if (placing) { moveGhost(sx, sy); placeAt(pickPlace(sx, sy)); return; }
   rc.setFromCamera(new THREE.Vector2(sx / innerWidth * 2 - 1, -(sy / innerHeight) * 2 + 1), camera);
   const hits = rc.intersectObjects([...unitObjs.map((u) => u.mesh), ...buildingMeshes], true);
   for (const h of hits) {
@@ -4122,7 +4171,7 @@ function update(dt, rawDt) {
     const t = threats[i];
     let slow = 1;
     if (t.type === 'shahed') {
-      for (const u of unitObjs) if (u.data.type === 'ew' && Math.hypot(u.mesh.position.x - t.x, u.mesh.position.z - t.z) < UNITS.ew.range) { slow = UNITS.ew.slow; break; }
+      for (const u of unitObjs) if (u.data.type === 'ew' && Math.hypot(u.mesh.position.x - t.x, u.mesh.position.z - t.z) < rangeOf(u)) { slow = UNITS.ew.slow; break; }
       if (t.mesh.userData.prop) t.mesh.userData.prop.rotation.z += dt * 60;
     }
     const tx = t.tgt.x, tz = t.tgt.z, ty = t.tgt.y0 + Math.max(3, t.tgt.h * 0.6);
@@ -4186,7 +4235,7 @@ function update(dt, rawDt) {
     for (const t of threats) {
       if (!s.targets.includes(t.type) || !pr.t.includes(t.type)) continue;
       const d = Math.hypot(t.x - up.x, t.z - up.z);
-      if (d < s.range && d < bd) { bd = d; tgt = t; }
+      if (d < rangeOf(u) && d < bd) { bd = d; tgt = t; }
     }
     const head = u.mesh.userData.head;
     if (tgt) {
@@ -5306,7 +5355,7 @@ $('speedBtn').onclick = () => { speed = speed === 1 ? 2 : speed === 2 ? 4 : 1; $
 $('soundBtn').onclick = () => { sound = !sound; $('soundBtn').textContent = sound ? '🔊' : '🔇'; if (master) master.gain.value = sound ? 0.9 : 0; };
 
 load();
-state.units.forEach(spawnUnit);
+state.units.slice().forEach(spawnUnit);
 V5.afterLoad();
 try { if (localStorage.getItem('kyiv_ranges') === '1') setShowRanges(true); } catch (_) {}
 setMusic(musicOn);
@@ -6108,7 +6157,7 @@ updateHud();
 if (state.over) showModal('💥 Подол разрушен', ['Эта партия завершена.'], 'Начать заново', resetGame);
 else if (state.day === 1 && !state.units.length) showModal('🏛️ Вы — мэр Киева', '<p class="lead">Защитите <b>Подол</b> от ночных атак. Район построен по настоящей карте. Днём ставьте ППО и генераторы, ночью сбивайте шахеды и ракеты. Игра идёт, пока стоит хоть один дом.</p><details open><summary>🌞 День и ночь</summary><ul><li>Днём город живёт: люди гуляют, машины ездят. Ставьте ППО и генераторы (магазин слева, его можно свернуть), чините дома.</li><li>Ночью долгая тревога: шахеды, крылатые ракеты и баллистика. Шахед слышно издалека, звук растёт, когда он подлетает.</li><li>Попадания разрушают дома, начинаются пожары. Скорые и пожарные едут сами.</li></ul></details><details><summary>🎮 Управление</summary><ul><li>Карта: ЛКМ или палец двигает, колесо или два пальца приближают, ПКМ поворачивает.</li><li>✈️ или F — свободный полёт. 🚶 или G — прогулка пешком.</li><li>◎ или R — радиусы всех ППО и РЭБ. 🎵 или M — музыка. ⚙ — качество графики.</li><li>Мобильная группа: нажмите на неё → «Сесть за пулемёт», стреляете сами.</li></ul></details><details><summary>🛡 ППО и укрытия</summary><ul><li>У ППО есть боезапас: когда он кончается, установка перезаряжается.</li><li>Шахеды обведены красным кругом. Обломки сбитых целей падают и могут попасть в дома.</li><li>По тревоге жители бегут в метро и подвалы. Укрытия и бригады — вкладка 👥.</li><li>⚡ Подстанции, 💧 водоканал, 🏥 больница и 🌉 мост: попадание бьёт сразу по нескольким районам.</li></ul></details><details><summary>📱 Telegram, повторы, события</summary><ul><li>📱 Telegram (кнопка справа внизу или T): прогноз на ночь, новости и радар. Прогноз иногда ошибается.</li><li>🎬 Утром повтор лучшего сбития, 📸 или P — фото-режим.</li><li>Каждая 7-я ночь — массированная атака с таблицей районов.</li></ul></details>', 'Начать');
 requestAnimationFrame(frame);
-window.__game = { V5, GFX, V6, EDGE, YARDS, scene, roads, trees, renderer, sim: (n, dt) => { for (let i = 0; i < n; i++) update(dt || 0.05, dt || 0.05); }, nightStats: () => nightStats, setWalkMode, fly, lights, wrecks, setShowRanges, setMusic, cars, people, allB, terrainH, buildingMeshes, takeControl: (i) => takeControl(unitObjs[i]), state, cam, fly, aim, buildings, unitObjs, threats, startNight, setFlyMode, hitBuilding, spawnThreat, rescues, nodes,
+window.__game = { V5, GFX, V6, EDGE, YARDS, startPlacing, pickPlace, onTap: (x, y) => onTap(x, y), dropRoofUnits, scene, roads, trees, renderer, sim: (n, dt) => { for (let i = 0; i < n; i++) update(dt || 0.05, dt || 0.05); }, nightStats: () => nightStats, setWalkMode, fly, lights, wrecks, setShowRanges, setMusic, cars, people, allB, terrainH, buildingMeshes, takeControl: (i) => takeControl(unitObjs[i]), state, cam, fly, aim, buildings, unitObjs, threats, startNight, setFlyMode, hitBuilding, spawnThreat, rescues, nodes,
   placeAt: (type, x, z) => { placing = type; placeAt(new THREE.Vector3(x, 0, z)); placing = null; }, keys, setFiring: (v) => { firing = v; }, skip: (t) => { nightT += t; } };
 })();
 </script>
