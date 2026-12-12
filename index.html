@@ -1240,18 +1240,18 @@ const ST_N = 64;
 const stateData = new Uint8Array(ST_N * ST_N * 4);
 const stateTex = new THREE.DataTexture(stateData, ST_N, ST_N, THREE.RGBAFormat);
 stateTex.needsUpdate = true;
-const VS_HEAD = 'uniform sampler2D uState;\nattribute float bid;\nattribute float bby;\nvarying float vDmg;\n';
+const VS_HEAD = 'uniform sampler2D uState;\nattribute float bid;\nattribute float bby;\nvarying float vDmg;\nvarying float vDark;\n';
 function vsBody(roof) {
   return `vec4 bst = texture2D(uState, (vec2(mod(bid, ${ST_N}.0), floor(bid / ${ST_N}.0)) + 0.5) / ${ST_N}.0);
-vDmg = bst.r;
+vDmg = bst.r; vDark = bst.a;
 ${roof ? 'if (bst.g > 0.5 || bst.b > 0.5) transformed.y = min(transformed.y, bby);' : 'if (bst.g > 0.5) transformed.y = min(transformed.y, bby + 1.2);'}`;
 }
 function patchBuildingMat(mat, roof) {
   mat.onBeforeCompile = (sh) => {
     sh.uniforms.uState = { value: stateTex };
     sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\n' + VS_HEAD).replace('#include <begin_vertex>', '#include <begin_vertex>\n' + vsBody(roof));
-    if (!mat.isMeshDepthMaterial) sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vDmg;')
-      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ndiffuseColor.rgb *= 1.0 - vDmg * 0.65;\ntotalEmissiveRadiance *= 1.0 - vDmg;');
+    if (!mat.isMeshDepthMaterial) sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vDmg;\nvarying float vDark;')
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ndiffuseColor.rgb *= 1.0 - vDmg * 0.65;\ntotalEmissiveRadiance *= (1.0 - vDmg) * (1.0 - vDark * 0.93);');
   };
   mat.customProgramCacheKey = () => 'bld' + (roof ? 'R' : 'W') + (mat.isMeshDepthMaterial ? 'D' : '');
   return mat;
@@ -2227,6 +2227,7 @@ function findPath(a, b) {
   return path.reverse();
 }
 // Фонари вдоль улиц: светятся ночью (если есть энергия)
+let LAMP_GEO = null; // фонари: цвет вершины = 0, если в районе нет света
 const lampMat = new THREE.PointsMaterial({ map: TEX_GLOW, color: 0xffd38a, size: 5, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
 {
   const pts = [], posts = [];
@@ -2245,6 +2246,7 @@ const lampMat = new THREE.PointsMaterial({ map: TEX_GLOW, color: 0xffd38a, size:
   }
   for (const [x, y, z] of promenadeLamps) { pts.push(x, y + 5.5, z); posts.push([x, y - 1.5, z]); }
   const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(pts.length).fill(1), 3)); lampMat.vertexColors = true; LAMP_GEO = g;
   scene.add(new THREE.Points(g, lampMat));
   const pi = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.1, 0.14, 7, 5), new THREE.MeshLambertMaterial({ color: 0x2f3338 }), posts.length);
   const mtx = new THREE.Matrix4();
@@ -2421,8 +2423,8 @@ const UNITS = {
   patriot: { tab: 'def', em: '🎯', name: 'ЗРК Patriot', cost: 2200, range: 1400, dmg: 220, color: 0xa78bfa, rate: 3.6, energy: 8, targets: ['ballistic', 'cruise', 'shahed'], kind: 'sam', mag: 4, reload: 32, desc: 'Против баллистики' },
   radar:   { tab: 'def', em: '📶', name: 'РЛС', cost: 600, range: 2200, color: 0x4ade80, energy: 2, desc: 'Видит цели издалека и отличает «Герберы» от шахедов' },
   ew:      { tab: 'def', em: '📡', name: 'РЭБ', cost: 250, range: 380, slow: 0.5, color: 0x22d3ee, energy: 3, desc: 'Замедляет шахеды' },
-  gen:     { tab: 'en', em: '⛽', name: 'Генератор', cost: 200, gen: 6, desc: '+6 ⚡' },
-  solar:   { tab: 'en', em: '☀️', name: 'СЭС', cost: 450, gen: 14, desc: '+14 ⚡' },
+  gen:     { tab: 'en', em: '⛽', name: 'Генератор', cost: 200, gen: 6, desc: '+6 ⚡, держит свет и ППО в 200 м при отключении' },
+  solar:   { tab: 'en', em: '☀️', name: 'СЭС', cost: 450, gen: 14, desc: '+14 ⚡, держит свет и ППО в 200 м при отключении' },
   shelter: { tab: 'res', em: '🛡', name: 'Укрытие', cost: 350, desc: 'Подвал-укрытие ещё на ~5% жителей' },
 };
 // Приоритеты целей: что установка сбивает (выбирается в карточке)
@@ -3497,7 +3499,7 @@ function updateLife(dt) {
   cars.forEach((c, i) => {
     c.mesh.visible = i < showCars;
     if (!c.mesh.visible) return;
-    const r = stepAgent(c, c.speed * dt);
+    const r = stepAgent(c, c.speed * dt * ALARM.carMul);
     const lane = Math.max(1.6, (r.w || 8) / 4);
     const x = r.x + -r.dz * lane, z = r.z + r.dx * lane;
     c.mesh.position.set(x, terrainH(x, z) + 0.25, z);
@@ -3876,7 +3878,7 @@ function selectUnit(o) {
   o.mesh.userData.ring.material.opacity = 0.9;
   if (s.range) { o.rangeMesh = rangeRing(rangeOf(o), 0x38bdf8); o.rangeMesh.position.set(o.mesh.position.x, 1, o.mesh.position.z); scene.add(o.rangeMesh); }
   const lvl = o.data.level || 1;
-  const desc = [s.desc, `Уровень ${lvl}`, s.dmg ? `Урон ${Math.round(s.dmg * levelMul(o))}` : '', s.range ? `Радиус ${Math.round(rangeOf(o))} м` + (o.data.ry ? ' (на крыше, +15 %)' : '') : '', s.mag ? (o.reload > 0 ? `⏳ перезарядка ${Math.ceil(o.reload)} с` : `Боезапас ${o.ammo}/${s.mag}`) + ` · перезарядка ${s.reload} с` : ''].filter(Boolean).join(' · ') + V5.crewDesc(o);
+  const desc = [s.desc, `Уровень ${lvl}`, s.dmg ? `Урон ${Math.round(s.dmg * levelMul(o))}` : '', s.range ? `Радиус ${Math.round(rangeOf(o))} м` + (o.data.ry ? ' (на крыше, +15 %)' : '') : '', s.mag ? (o.reload > 0 ? `⏳ перезарядка ${Math.ceil(o.reload)} с` : `Боезапас ${o.ammo}/${s.mag}`) + ` · перезарядка ${s.reload} с` : ''].filter(Boolean).join(' · ') + V5.crewDesc(o) + ENERGY.desc(o);
   const btns = [];
   if (o.data.type === 'mobile') btns.push(['🎮 Сесть за пулемёт', () => takeControl(o)], V68.cardBtn(o));
   if (s.dmg) { const opts = prioOptions(o.data.type); if (opts.length > 1) btns.push([`🎯 Цели: ${prioOf(o).name}`, () => { const i = opts.indexOf(prioOf(o)); o.data.prio = opts[(i + 1) % opts.length].id; save(); selectUnit(o); }]); }
@@ -4209,7 +4211,7 @@ function startNight() {
 function endNight() {
   state.phase = 'day';
   hideBanner();
-  airRaidSiren(false);
+  airRaidSiren(false); ALARM.allClear();
   let taxes = 0;
   for (const b of buildings) if (b.hp > 0) taxes += b.tax * (b.hp / b.maxHp);
   taxes = Math.round(taxes * 0.15 * (0.5 + state.mood / 100) * V5.taxMul());
@@ -4238,6 +4240,7 @@ function endNight() {
     `Настроение жителей: ${Math.round(state.mood)}% (влияет на налоги)`,
     energyBalance() < 0 ? '🔌 Не хватает энергии: окна тёмные, ППО стреляет медленнее' : '',
     ...V68.morningLines(nightStats),
+    ENERGY.dark.size ? `🔌 Без света: ${ENERGY.darkNames().join(', ')}. Почините подстанцию или поставьте генераторы рядом с ППО` : '',
     ...v5lines,
   ], lost ? 'Начать заново' : 'Начать день ' + state.day, lost ? resetGame : () => V5.afterMorning());
   updateHud(); renderShop();
@@ -4397,7 +4400,7 @@ function update(dt, rawDt) {
       head.rotation.x = -Math.atan2(tgt.y, bd) * 0.8;
     }
     if (!tgt || u.cd > 0) continue;
-    u.cd = s.rate * V5.rateMul(u);
+    u.cd = s.rate * V5.rateMul(u) * ENERGY.unitMul(u);
     if (s.kind === 'gun') {
       tmpA.set(up.x, up.y + 5, up.z);
       tmpB.set(tgt.x + (Math.random() - 0.5) * 3, tgt.y, tgt.z + (Math.random() - 0.5) * 3);
@@ -4570,6 +4573,77 @@ function updateHud() {
   $('phaseBtn').classList.toggle('hidden', state.phase !== 'day' || state.over || !!control);
   V5.hud();
 }
+
+// ============================================================
+//  v6.9 — энергосеть районов и тревога.
+//  Подстанция выбита → её микрорайоны без света: окна тёмные,
+//  ППО стреляет медленнее, РЛС видит хуже, укрытия вмещают меньше.
+//  Генератор или СЭС в радиусе 200 м держит свет и технику рядом.
+//  По тревоге машины прижимаются и стоят, после отбоя город оживает.
+// ============================================================
+const ENERGY = (() => {
+  const BACKUP_R = 200;
+  let dark = new Set(), sig = '', acc = 9, ready = false;
+  let MICRO = [], infra = [];
+  function init() { MICRO = V5.debug.MICRO; infra = V5.debug.infra; ready = true; refresh(true); }
+  function mdAt(x, z) { let bi = 0, bd = Infinity; for (let i = 0; i < MICRO.length; i++) { const m = MICRO[i], d = (m.x - x) ** 2 + (m.z - z) ** 2; if (d < bd) { bd = d; bi = i; } } return MICRO[bi] && MICRO[bi].id; }
+  function backups() { const a = []; for (const o of unitObjs) { const s = UNITS[o.data.type]; if (s.gen) a.push(o.mesh.position); } return a; }
+  function hasBackup(x, z, bk) { for (const p of bk || backups()) if ((p.x - x) ** 2 + (p.z - z) ** 2 < BACKUP_R * BACKUP_R) return true; return false; }
+  // есть ли свет в точке (для установок и укрытий)
+  function powered(x, z, md) { if (!ready || !dark.size) return true; if (!dark.has(md || mdAt(x, z))) return true; return hasBackup(x, z); }
+  const poweredUnit = (o) => { const p = o.mesh.position; if (o.md == null || o.mdX !== p.x) { o.md = mdAt(p.x, p.z); o.mdX = p.x; } return powered(p.x, p.z, o.md); };
+  function unitMul(o) { return poweredUnit(o) ? 1 : 1.6; }           // перезарядка между выстрелами длиннее
+  function radarMul(o) { return poweredUnit(o) ? 1 : 0.5; }          // РЛС без питания видит вдвое ближе
+  function shelterMul(s) { return powered(s.x, s.z) ? 1 : 0.7; }      // нет вентиляции и света: вмещает меньше
+  function refresh(force) {
+    const now = new Set();
+    for (const o of infra) if (o.kind === 'sub' && o.hp < o.maxHp * 0.5) for (const md of o.serves) now.add(md);
+    const bk = backups();
+    const s = [...now].sort().join(',') + '|' + bk.map((p) => Math.round(p.x) + ':' + Math.round(p.z)).join(',');
+    if (!force && s === sig) return;
+    const newly = [...now].filter((m) => !dark.has(m));
+    sig = s; dark = now;
+    let n = 0;
+    for (const b of buildings) {
+      const off = dark.has(b.md) && !hasBackup(b.x, b.z, bk);
+      const o = b.id * 4 + 3, v = off ? 255 : 0;
+      if (stateData[o] !== v) { stateData[o] = v; n++; }
+    }
+    if (n) stateTex.needsUpdate = true;
+    if (LAMP_GEO) {
+      const pa = LAMP_GEO.attributes.position, ca = LAMP_GEO.attributes.color; let ch = false;
+      for (let i = 0; i < pa.count; i++) {
+        const x = pa.getX(i), z = pa.getZ(i), v = dark.size && dark.has(mdAt(x, z)) && !hasBackup(x, z, bk) ? 0 : 1;
+        if (ca.getX(i) !== v) { ca.setXYZ(i, v, v, v); ch = true; }
+      }
+      if (ch) ca.needsUpdate = true;
+    }
+    if (newly.length && !force) {
+      const names = newly.map((m) => (MICRO.find((q) => q.id === m) || {}).name).join(', ');
+      banner(`🔌 Без света: ${names}. Генератор или СЭС рядом держит ППО и дома`, 5, true);
+    }
+  }
+  function update(dt) { if (!ready) return; acc += dt; if (acc >= 1) { acc = 0; refresh(false); } }
+  function darkNames() { return [...dark].map((m) => (MICRO.find((q) => q.id === m) || {}).name); }
+  function desc(o) { return poweredUnit(o) ? '' : ' · 🔌 нет света в районе: ' + (o.data.type === 'radar' ? 'видит вдвое ближе' : 'стреляет медленнее') + '. Поставьте генератор в 200 м'; }
+  return { init, update, refresh, powered, unitMul, radarMul, shelterMul, darkNames, desc, mdAt, get dark() { return dark; } };
+})();
+
+// --- Тревога: машины прижимаются и стоят, после отбоя трогаются ---
+const ALARM = (() => {
+  let k = 1, revive = 0;
+  function update(dt) {
+    const target = state.phase === 'night' ? 0 : 1;
+    k += (target - k) * Math.min(1, dt * (target ? 0.35 : 0.8));
+    if (revive > 0) revive -= dt;
+  }
+  function allClear() {
+    revive = 20; k = 0.05;
+    banner('✅ Отбой воздушной тревоги. Город оживает', 5, true);
+    try { V5.debug.post('city', '✅ Отбой тревоги в Киеве. Жители выходят из укрытий, транспорт возобновляет движение.', { quiet: true }); } catch (_) {}
+  }
+  return { update, allClear, get carMul() { return k; }, get reviving() { return revive > 0; } };
+})();
 
 // ============================================================
 //  v5: укрытия и метро, разведка и Telegram-телефон с радаром,
@@ -4819,7 +4893,7 @@ const V5 = (() => {
       for (const [s, d] of ds) {
         if (d > REACH || left <= 0) break;
         s.demand += left;
-        const take = Math.min(left, s.cap - s.load);
+        const take = Math.min(left, Math.round(s.cap * ENERGY.shelterMul(s)) - s.load);
         if (take <= 0) { turned.add(b.md); continue; }
         s.load += take; left -= take; if (!b.shel) b.shel = s;
         // далеко идти: часть жителей не успевает к первой волне
@@ -5481,6 +5555,7 @@ const V5 = (() => {
 })();
 
 V5.init();
+ENERGY.init();
 
 // ============================================================
 //  Сохранение
@@ -5922,7 +5997,7 @@ const V68 = (() => {
       for (const r of radars) {
         if (seen && (ident || !t.decoy)) break;
         const p = r.mesh.position;
-        if (Math.hypot(t.x - p.x, t.z - p.z) < rangeOf(r)) { if (!seen) t.early = true; seen = true; ident = true; }
+        if (Math.hypot(t.x - p.x, t.z - p.z) < rangeOf(r) * ENERGY.radarMul(r)) { if (!seen) t.early = true; seen = true; ident = true; }
       }
       if (!(seen && (ident || !t.decoy))) for (const o of others) {
         const p = o.mesh.position, d = Math.hypot(t.x - p.x, t.z - p.z);
@@ -6413,7 +6488,7 @@ function frame(now) {
   updateCamera(rawDt);
   V6.update(rawDt);
   updateSunFog();
-  EDGE.update(rawDt); YARDS.update(); V68.update(rawDt);
+  EDGE.update(rawDt); YARDS.update(); V68.update(rawDt); ENERGY.update(rawDt); ALARM.update(rawDt);
   updateListener();
   updateAmbience(rawDt);
   updateLabels();
@@ -6435,7 +6510,7 @@ updateHud();
 if (state.over) showModal('💥 Подол разрушен', ['Эта партия завершена.'], 'Начать заново', resetGame);
 else if (state.day === 1 && !state.units.length) showModal('🏛️ Вы — мэр Киева', '<p class="lead">Защитите <b>Подол</b> от ночных атак. Район построен по настоящей карте. Днём ставьте ППО и генераторы, ночью сбивайте шахеды и ракеты. Игра идёт, пока стоит хоть один дом.</p><details open><summary>🌞 День и ночь</summary><ul><li>Днём город живёт: люди гуляют, машины ездят. Ставьте ППО и генераторы (магазин слева, его можно свернуть), чините дома.</li><li>Ночью долгая тревога: шахеды, крылатые ракеты и баллистика. Шахед слышно издалека, звук растёт, когда он подлетает.</li><li>Попадания разрушают дома, начинаются пожары. Скорые и пожарные едут сами.</li></ul></details><details><summary>🎮 Управление</summary><ul><li>Карта: ЛКМ или палец двигает, колесо или два пальца приближают, ПКМ поворачивает.</li><li>✈️ или F — свободный полёт. 🚶 или G — прогулка пешком.</li><li>◎ или R — радиусы всех ППО и РЭБ. 🎵 или M — музыка. ⚙ — качество графики.</li><li>Мобильная группа: нажмите на неё → «Сесть за пулемёт», стреляете сами.</li></ul></details><details><summary>🛡 ППО и укрытия</summary><ul><li>У ППО есть боезапас: когда он кончается, установка перезаряжается.</li><li>Шахеды обведены красным кругом. Обломки сбитых целей падают и могут попасть в дома.</li><li>По тревоге жители бегут в метро и подвалы. Укрытия и бригады — вкладка 👥.</li><li>⚡ Подстанции, 💧 водоканал, 🏥 больница и 🌉 мост: попадание бьёт сразу по нескольким районам.</li></ul></details><details><summary>📱 Telegram, повторы, события</summary><ul><li>📱 Telegram (кнопка справа внизу или T): прогноз на ночь, новости и радар. Прогноз иногда ошибается.</li><li>🎬 Утром повтор лучшего сбития, 📸 или P — фото-режим.</li><li>Каждая 7-я ночь — массированная атака с таблицей районов.</li></ul></details>', 'Начать');
 requestAnimationFrame(frame);
-window.__game = { V5, GFX, V6, EDGE, YARDS, V68, spawnUnit, PODIL_C, carLinked, startPlacing, pickPlace, onTap: (x, y) => onTap(x, y), dropRoofUnits, scene, roads, trees, renderer, sim: (n, dt) => { for (let i = 0; i < n; i++) update(dt || 0.05, dt || 0.05); }, nightStats: () => nightStats, setWalkMode, fly, lights, wrecks, setShowRanges, setMusic, cars, people, allB, terrainH, buildingMeshes, takeControl: (i) => takeControl(unitObjs[i]), state, cam, fly, aim, buildings, unitObjs, threats, startNight, setFlyMode, hitBuilding, spawnThreat, rescues, nodes,
+window.__game = { V5, GFX, V6, EDGE, YARDS, V68, ENERGY, ALARM, spawnUnit, PODIL_C, carLinked, startPlacing, pickPlace, onTap: (x, y) => onTap(x, y), dropRoofUnits, scene, roads, trees, renderer, sim: (n, dt) => { for (let i = 0; i < n; i++) update(dt || 0.05, dt || 0.05); }, nightStats: () => nightStats, setWalkMode, fly, lights, wrecks, setShowRanges, setMusic, cars, people, allB, terrainH, buildingMeshes, takeControl: (i) => takeControl(unitObjs[i]), state, cam, fly, aim, buildings, unitObjs, threats, startNight, setFlyMode, hitBuilding, spawnThreat, rescues, nodes,
   placeAt: (type, x, z) => { placing = type; placeAt(new THREE.Vector3(x, 0, z)); placing = null; }, keys, setFiring: (v) => { firing = v; }, skip: (t) => { nightT += t; } };
 })();
 </script>
