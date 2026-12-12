@@ -244,6 +244,7 @@ body.touch .btn{min-height:34px}
   <div class="pill" id="dayPill">☀️ День 1</div>
   <div class="pill" id="clockPill" style="display:none">🕐 <span id="clock">22:00</span></div>
   <div class="pill">💰 <span id="money">0</span> ₴</div>
+  <button class="pill" id="mayorPill" title="Карьера мэра и ночь дня" style="cursor:pointer;color:inherit;font-family:inherit">🏛 <span id="mayor">50</span></button>
   <div class="pill" id="moodPill">😊 <span id="mood">70</span>%</div>
   <div class="pill" id="energyPill">⚡ <span id="energy">0</span></div>
   <div class="pill" id="housePill">🏠 <span id="houses">0</span></div>
@@ -2625,16 +2626,26 @@ function sfx(kind, pos) {
     if (!voiceOk('boom', t0, 3, 0.22, air ? 1.6 : 2.6)) { if (lastBoomGain) { try { lastBoomGain.gain.setTargetAtTime(Math.min(2.2, lastBoomGain.gain.value * 1.12), now, 0.05); } catch (_) {} } return; }
     const vol = a.createGain(); vol.gain.value = 1; vol.connect(lp); lastBoomGain = vol;
     const send = cityVerb ? (() => { const s2 = a.createGain(); s2.gain.value = air ? 0.35 : 0.6; s2.connect(cityVerb); return s2; })() : null;
+    // эхо между домами: короткие отражения от фасадов, тем плотнее, чем теснее застройка вокруг
+    let echo = null;
+    if (pos && !air) {
+      let dense = 0; for (let i = 0; i < buildings.length && dense < 12; i += 3) { const bb = buildings[i]; if (Math.abs(bb.x - pos.x) < 90 && Math.abs(bb.z - pos.z) < 90) dense++; }
+      echo = a.createGain(); echo.gain.value = 0.25 + dense * 0.03;
+      const lpE = a.createBiquadFilter(); lpE.type = 'lowpass'; lpE.frequency.value = 1100; echo.connect(lpE);
+      for (const [dt0, gv] of [[0.11 + Math.random() * 0.05, 0.55], [0.27 + Math.random() * 0.08, 0.38], [0.46 + Math.random() * 0.1, 0.22]]) {
+        const dl = a.createDelay(1); dl.delayTime.value = dt0 * (dense > 6 ? 0.8 : 1.15); const dg = a.createGain(); dg.gain.value = gv; lpE.connect(dl); dl.connect(dg); dg.connect(vol);
+      }
+    }
     // 1) тупой удар (без шипящего верха)
     const o = a.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(air ? 110 : 85, t0); o.frequency.exponentialRampToValueAtTime(28, t0 + 0.9);
     env(o, air ? 1.5 : 2.6, 0.004, air ? 0.6 : 1.1, t0).connect(vol);
     // 2) тело взрыва: шум только в низах и средних, быстро темнеет
     const n2 = noise(), lp2 = a.createBiquadFilter(); lp2.type = 'lowpass'; lp2.Q.value = 0.5;
     lp2.frequency.setValueAtTime(air ? 900 : 700, t0); lp2.frequency.exponentialRampToValueAtTime(90, t0 + (air ? 0.9 : 1.6)); n2.connect(lp2);
-    const g2 = env(lp2, air ? 1.6 : 2.4, 0.006, air ? 0.9 : 1.8, t0); g2.connect(vol); if (send) g2.connect(send);
+    const g2 = env(lp2, air ? 1.6 : 2.4, 0.006, air ? 0.9 : 1.8, t0); g2.connect(vol); if (send) g2.connect(send); if (echo) g2.connect(echo);
     // 3) короткий «хлопок» в середине, без высоких частот
     const n1 = noise(), bp = a.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = air ? 420 : 320; bp.Q.value = 0.9; n1.connect(bp);
-    env(bp, air ? 1.4 : 1.6, 0.002, 0.12, t0).connect(vol);
+    { const gb = env(bp, air ? 1.4 : 1.6, 0.002, 0.12, t0); gb.connect(vol); if (echo) gb.connect(echo); }
     // 4) раскатистый гул над городом
     const n4 = noise(), lp4 = a.createBiquadFilter(); lp4.type = 'lowpass'; lp4.frequency.value = 160; n4.connect(lp4);
     const g4 = env(lp4, air ? 0.45 : 0.9, 0.2, air ? 1.8 : 3.2, t0); g4.connect(vol); if (send) g4.connect(send);
@@ -4201,6 +4212,7 @@ function startNight() {
   cancelPlacing(); closeCard();
   state.phase = 'night';
   spawnPlan = V5.takePlan();
+  { const dp = CAREER.takePlan(); if (dp) spawnPlan = dp; }
   nightT = 0;
   nightStats = { kills: 0, hits: 0, destroyed: 0, reward: 0, total: spawnPlan.length, debris: 0, debrisHits: 0, decoys: spawnPlan.filter((e) => e.decoy).length, decoysId: 0, wasted: 0 };
   V5.onNightStart();
@@ -4239,6 +4251,7 @@ function endNight() {
     `Налоги за день: ${taxes} ₴`,
     `Настроение жителей: ${Math.round(state.mood)}% (влияет на налоги)`,
     energyBalance() < 0 ? '🔌 Не хватает энергии: окна тёмные, ППО стреляет медленнее' : '',
+    ...(lost ? [] : CAREER.onMorning(nightStats)),
     ...V68.morningLines(nightStats),
     ENERGY.dark.size ? `🔌 Без света: ${ENERGY.darkNames().join(', ')}. Почините подстанцию или поставьте генераторы рядом с ППО` : '',
     ...v5lines,
@@ -4643,6 +4656,97 @@ const ALARM = (() => {
     try { V5.debug.post('city', '✅ Отбой тревоги в Киеве. Жители выходят из укрытий, транспорт возобновляет движение.', { quiet: true }); } catch (_) {}
   }
   return { update, allClear, get carMul() { return k; }, get reviving() { return revive > 0; } };
+})();
+
+// ============================================================
+//  v7.0 — карьера мэра, «Ночь дня» и личная таблица рекордов.
+//  Всё хранится локально в браузере, без сервера.
+// ============================================================
+const CAREER = (() => {
+  const KEY = 'kyiv_career_v1';
+  const RANKS = [
+    { r: 0, name: 'Исполняющий обязанности' },
+    { r: 40, name: 'Мэр Подола' },
+    { r: 60, name: 'Уважаемый мэр' },
+    { r: 75, name: 'Мэр, которому верят' },
+    { r: 90, name: 'Легенда Киева' },
+  ];
+  // районы-заглушки: открываются рейтингом и стажем, сами районы — в следующих версиях
+  const DISTRICTS = [
+    { id: 'podil', name: 'Подол', need: 0, day: 0, open: true },
+    { id: 'obolon', name: 'Оболонь', need: 60, day: 5 },
+    { id: 'verh', name: 'Верхний город', need: 70, day: 10 },
+    { id: 'center', name: 'Центр', need: 80, day: 15 },
+    { id: 'trukh', name: 'Труханов остров', need: 90, day: 21 },
+  ];
+  const RIVALS = ['Оболонь', 'Печерск', 'Соломенка', 'Дарница', 'Святошин', 'Голосеево', 'Троещина', 'Виноградарь', 'Позняки'];
+  let C = null, dailyArmed = false, dailyNight = false;
+  function ld() { try { C = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (_) { C = null; } C = C || {}; C.rating = C.rating == null ? 50 : C.rating; C.unlocked = C.unlocked || ['podil']; C.daily = C.daily || {}; C.hist = C.hist || []; }
+  function sv() { try { localStorage.setItem(KEY, JSON.stringify(C)); } catch (_) {} }
+  const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  const todayRu = () => { const d = new Date(); return `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}`; };
+  function seedOf(str) { let h = 2166136261; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+  function rng(seed) { let a = seed; return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+  const rankOf = (r) => RANKS.filter((x) => r >= x.r).pop();
+  function hud() { const el = $('mayor'); if (el) el.textContent = Math.round(C.rating); const p = $('mayorPill'); if (p) p.title = `Рейтинг мэра: ${Math.round(C.rating)} · ${rankOf(C.rating).name}`; }
+  function init() { ld(); hud(); const p = $('mayorPill'); if (p) p.onclick = open; }
+  // одинаковая для всех ночь: план строится от даты, а не от случайности
+  function takePlan() {
+    if (!dailyArmed) { dailyNight = false; return null; }
+    dailyArmed = false; dailyNight = true;
+    const R = Math.random, r = rng(seedOf('kyiv-daily-' + today()));
+    Math.random = r;
+    let P; try { P = V5.debug.makePlan(6); } finally { Math.random = R; }
+    nightLen = P.len;
+    banner(`🗓 Ночь дня ${todayRu()}: у всех одинаковые цели и направления`, 5, true);
+    return P.plan.map((e) => Object.assign({}, e));
+  }
+  function score(ns) { return Math.max(0, Math.round(ns.kills * 10 - ns.hits * 6 - (ns.injured || 0) * 2 + ((ns.sheltered || 0) / Math.max(1, ns.res || 1)) * 150 - (ns.wasted || 0) * 3)); }
+  function board(sc) {
+    const r = rng(seedOf('kyiv-board-' + today()));
+    const rows = RIVALS.slice(0, 6).map((n) => ({ n: n + ' (бот)', sc: Math.round(120 + r() * 260) }));
+    rows.push({ n: 'Вы', sc, me: true });
+    return rows.sort((a, b) => b.sc - a.sc);
+  }
+  function onMorning(ns) {
+    if (!ns) return [];
+    const lines = [];
+    const killK = ns.total ? ns.kills / ns.total : 1, shK = ns.res ? (ns.sheltered || 0) / ns.res : 1;
+    const d = clamp(Math.round((killK - 0.6) * 12 + (shK - 0.7) * 10 - ns.hits * 0.6 - ns.destroyed * 2 - (ns.injured || 0) * 0.15), -12, 10);
+    const was = rankOf(C.rating);
+    C.rating = clamp(C.rating + d, 0, 100);
+    const now = rankOf(C.rating);
+    lines.push(`🏛 Рейтинг мэра: ${Math.round(C.rating)} (${d >= 0 ? '+' : ''}${d}) · ${now.name}${now !== was && now.r > was.r ? ' — повышение!' : ''}`);
+    for (const D of DISTRICTS) if (!C.unlocked.includes(D.id) && C.rating >= D.need && state.day >= D.day) {
+      C.unlocked.push(D.id);
+      lines.push(`🗝 Вам доверили район «${D.name}». Он появится в следующих версиях игры`);
+      try { V5.debug.post('city', `🏛 Горсовет доверил мэру Подола ещё и район «${D.name}». Подробности позже.`, { quiet: true }); } catch (_) {}
+    }
+    if (dailyNight) {
+      const sc = score(ns), k = today(), rec = C.daily[k] || { best: 0, tries: 0 };
+      rec.tries++; const isBest = sc > rec.best; if (isBest) rec.best = sc; C.daily[k] = rec;
+      const rows = board(rec.best), place = rows.findIndex((x) => x.me) + 1;
+      lines.push(`🗓 Ночь дня ${todayRu()}: счёт ${sc}${isBest ? ' — личный рекорд дня' : ''}. Место ${place} из ${rows.length}`);
+      dailyNight = false;
+    }
+    C.hist.push({ day: state.day - 1, r: Math.round(C.rating) }); if (C.hist.length > 60) C.hist.shift();
+    sv(); hud();
+    return lines;
+  }
+  function open() {
+    const r = Math.round(C.rating), rk = rankOf(C.rating), nx = RANKS.find((x) => x.r > C.rating);
+    const dist = DISTRICTS.map((D) => { const ok = C.unlocked.includes(D.id); return `<li>${ok ? '✅' : '🔒'} <b>${D.name}</b>${ok ? (D.id === 'podil' ? ' — ваш район' : ' — доверен, скоро в игре') : ` — рейтинг ${D.need}+ и ${D.day}+ ночей`}</li>`; }).join('');
+    const k = today(), rec = C.daily[k];
+    const days = Object.entries(C.daily).sort((a, b) => b[1].best - a[1].best).slice(0, 7).map(([d, v]) => `<li>${d.split('-').reverse().slice(0, 2).join('.')} — счёт ${v.best} (${v.tries} попыт.)</li>`).join('');
+    const rows = board(rec ? rec.best : 0).map((x, i) => `${i + 1}. ${x.me ? '<b>Вы</b>' : x.n} — ${x.sc}`).join('<br>');
+    const html = `<p class="lead">Рейтинг <b>${r}</b> · ${rk.name}${nx ? `. До звания «${nx.name}»: ${nx.r - r}` : ''}</p>
+<details open><summary>🗺 Районы</summary><ul>${dist}</ul></details>
+<details open><summary>🗓 Ночь дня ${todayRu()}</summary><p style="font-size:14px">У всех игроков в этот день одинаковая ночь: те же цели, время и направления. Сыграйте её следующей ночью и сравните счёт.</p>${rec ? `<p>Ваш лучший результат сегодня: <b>${rec.best}</b> (${rec.tries} попыт.)</p>` : ''}<p><small>${rows}</small></p><p><small>Боты — вымышленные районы для сравнения. Общая таблица с другими игроками появится позже.</small></p></details>
+${days ? `<details><summary>🏆 Мои лучшие дни</summary><ul>${days}</ul></details>` : ''}`;
+    if (state.phase === 'day' && !state.over) showModal('🏛 Карьера мэра', html, dailyArmed ? 'Ночь дня уже выбрана ✓' : '🗓 Следующая ночь — «Ночь дня»', () => { dailyArmed = true; banner('🗓 Следующая ночь будет «Ночью дня». Нажмите 🌙, когда будете готовы', 4, true); }, 'Закрыть');
+    else showModal('🏛 Карьера мэра', html, 'Закрыть');
+  }
+  return { init, takePlan, onMorning, open, hud, get rating() { return C.rating; }, get dailyArmed() { return dailyArmed; } };
 })();
 
 // ============================================================
@@ -5556,6 +5660,7 @@ const V5 = (() => {
 
 V5.init();
 ENERGY.init();
+CAREER.init();
 
 // ============================================================
 //  Сохранение
@@ -6510,7 +6615,7 @@ updateHud();
 if (state.over) showModal('💥 Подол разрушен', ['Эта партия завершена.'], 'Начать заново', resetGame);
 else if (state.day === 1 && !state.units.length) showModal('🏛️ Вы — мэр Киева', '<p class="lead">Защитите <b>Подол</b> от ночных атак. Район построен по настоящей карте. Днём ставьте ППО и генераторы, ночью сбивайте шахеды и ракеты. Игра идёт, пока стоит хоть один дом.</p><details open><summary>🌞 День и ночь</summary><ul><li>Днём город живёт: люди гуляют, машины ездят. Ставьте ППО и генераторы (магазин слева, его можно свернуть), чините дома.</li><li>Ночью долгая тревога: шахеды, крылатые ракеты и баллистика. Шахед слышно издалека, звук растёт, когда он подлетает.</li><li>Попадания разрушают дома, начинаются пожары. Скорые и пожарные едут сами.</li></ul></details><details><summary>🎮 Управление</summary><ul><li>Карта: ЛКМ или палец двигает, колесо или два пальца приближают, ПКМ поворачивает.</li><li>✈️ или F — свободный полёт. 🚶 или G — прогулка пешком.</li><li>◎ или R — радиусы всех ППО и РЭБ. 🎵 или M — музыка. ⚙ — качество графики.</li><li>Мобильная группа: нажмите на неё → «Сесть за пулемёт», стреляете сами.</li></ul></details><details><summary>🛡 ППО и укрытия</summary><ul><li>У ППО есть боезапас: когда он кончается, установка перезаряжается.</li><li>Шахеды обведены красным кругом. Обломки сбитых целей падают и могут попасть в дома.</li><li>По тревоге жители бегут в метро и подвалы. Укрытия и бригады — вкладка 👥.</li><li>⚡ Подстанции, 💧 водоканал, 🏥 больница и 🌉 мост: попадание бьёт сразу по нескольким районам.</li></ul></details><details><summary>📱 Telegram, повторы, события</summary><ul><li>📱 Telegram (кнопка справа внизу или T): прогноз на ночь, новости и радар. Прогноз иногда ошибается.</li><li>🎬 Утром повтор лучшего сбития, 📸 или P — фото-режим.</li><li>Каждая 7-я ночь — массированная атака с таблицей районов.</li></ul></details>', 'Начать');
 requestAnimationFrame(frame);
-window.__game = { V5, GFX, V6, EDGE, YARDS, V68, ENERGY, ALARM, spawnUnit, PODIL_C, carLinked, startPlacing, pickPlace, onTap: (x, y) => onTap(x, y), dropRoofUnits, scene, roads, trees, renderer, sim: (n, dt) => { for (let i = 0; i < n; i++) update(dt || 0.05, dt || 0.05); }, nightStats: () => nightStats, setWalkMode, fly, lights, wrecks, setShowRanges, setMusic, cars, people, allB, terrainH, buildingMeshes, takeControl: (i) => takeControl(unitObjs[i]), state, cam, fly, aim, buildings, unitObjs, threats, startNight, setFlyMode, hitBuilding, spawnThreat, rescues, nodes,
+window.__game = { V5, GFX, V6, EDGE, YARDS, V68, ENERGY, ALARM, CAREER, endNight: () => endNight(), spawnUnit, PODIL_C, carLinked, startPlacing, pickPlace, onTap: (x, y) => onTap(x, y), dropRoofUnits, scene, roads, trees, renderer, sim: (n, dt) => { for (let i = 0; i < n; i++) update(dt || 0.05, dt || 0.05); }, nightStats: () => nightStats, setWalkMode, fly, lights, wrecks, setShowRanges, setMusic, cars, people, allB, terrainH, buildingMeshes, takeControl: (i) => takeControl(unitObjs[i]), state, cam, fly, aim, buildings, unitObjs, threats, startNight, setFlyMode, hitBuilding, spawnThreat, rescues, nodes,
   placeAt: (type, x, z) => { placing = type; placeAt(new THREE.Vector3(x, 0, z)); placing = null; }, keys, setFiring: (v) => { firing = v; }, skip: (t) => { nightT += t; } };
 })();
 </script>
