@@ -2419,6 +2419,7 @@ const UNITS = {
   gepard:  { tab: 'def', em: '🛡️', name: 'ЗСУ Gepard', cost: 450, range: 480, dmg: 14, color: 0xf97316, rate: 0.12, energy: 3, targets: ['shahed', 'cruise'], kind: 'gun', mag: 60, reload: 8, desc: 'Скорострельная пушка' },
   iris:    { tab: 'def', em: '🚀', name: 'ЗРК IRIS-T', cost: 1000, range: 900, dmg: 90, color: 0x38bdf8, rate: 2.4, energy: 5, targets: ['shahed', 'cruise', 'ballistic'], kind: 'sam', mag: 8, reload: 22, desc: 'Ракеты, сбивает всё' },
   patriot: { tab: 'def', em: '🎯', name: 'ЗРК Patriot', cost: 2200, range: 1400, dmg: 220, color: 0xa78bfa, rate: 3.6, energy: 8, targets: ['ballistic', 'cruise', 'shahed'], kind: 'sam', mag: 4, reload: 32, desc: 'Против баллистики' },
+  radar:   { tab: 'def', em: '📶', name: 'РЛС', cost: 600, range: 2200, color: 0x4ade80, energy: 2, desc: 'Видит цели издалека и отличает «Герберы» от шахедов' },
   ew:      { tab: 'def', em: '📡', name: 'РЭБ', cost: 250, range: 380, slow: 0.5, color: 0x22d3ee, energy: 3, desc: 'Замедляет шахеды' },
   gen:     { tab: 'en', em: '⛽', name: 'Генератор', cost: 200, gen: 6, desc: '+6 ⚡' },
   solar:   { tab: 'en', em: '☀️', name: 'СЭС', cost: 450, gen: 14, desc: '+14 ⚡' },
@@ -2482,6 +2483,11 @@ function makeUnitMesh(type) {
     const mast = box(0.6, 12, 0.6, 0x888888); mast.position.y = 9; g.add(mast);
     const dish = new THREE.Mesh(new THREE.CylinderGeometry(3, 3, 0.4, 12), new THREE.MeshLambertMaterial({ color: 0x9ca3af }));
     dish.rotation.x = Math.PI / 2; head.add(dish); head.position.y = 14;
+  } else if (type === 'radar') {
+    const b = box(6, 2.6, 9, 0x4b5a3a); b.position.y = 2; g.add(b);
+    const mast = box(0.7, 6, 0.7, 0x6b7280); mast.position.y = 6; g.add(mast);
+    const ant = box(7, 3.2, 0.4, 0x9ca3af); head.add(ant); const back = box(1.2, 1.2, 1.2, 0x374151); back.position.z = -0.6; head.add(back);
+    head.position.y = 10; g.userData.spin = true;
   } else if (type === 'gen') {
     const b = box(8, 4, 5, 0xd97706); b.position.y = 2.6; g.add(b);
     const p = box(1, 3, 1, 0x333333); p.position.set(2.5, 6, 0); g.add(p);
@@ -2956,6 +2962,8 @@ function spawnThreat(type, e) {
     dmg: S.dmg, reward: Math.round(S.reward * (1 + (state.day - 1) * 0.08)), prog: 0, wob: Math.random() * 10, lastD: 0, e };
   // шахеды часто заходят «змейкой» через промежуточную точку
   if (type === 'shahed' && Math.random() < 0.6) { const a2 = ang + (Math.random() - 0.5) * 1.2; t.wp = { x: PODIL_C[0] + Math.cos(a2) * 900, z: PODIL_C[1] + Math.sin(a2) * 900 }; }
+  // «Гербера»: дешёвая ложная цель, выглядит и звучит как шахед, урона нет — на неё тратят ракеты
+  if (e && e.decoy) { t.decoy = true; t.hp = t.maxHp = 16; t.dmg = 0; t.reward = 8; mesh.traverse((o) => { if (o.isMesh && o.material && o.material.color && o.material !== undefined) { o.material = o.material.clone(); o.material.color.offsetHSL(0, -0.1, 0.18); } }); }
   mesh.position.set(t.x, t.y, t.z);
   scene.add(mesh);
   threats.push(t);
@@ -3633,12 +3641,13 @@ function updateTargetMarks() {
   const show = (control || cam.mode === 'fly') && state.phase === 'night';
   let k = 0;
   if (show) for (const t of threats) {
+    if (!t.seen) continue;
     const p = project(t.x, t.y, t.z); if (!p) continue;
     let el = tmarks[k];
     if (!el) { el = document.createElement('div'); el.className = 'tm'; el.innerHTML = '<span></span>'; labelsEl.appendChild(el); tmarks.push(el); }
     el.style.display = ''; el.style.left = p.x + 'px'; el.style.top = p.y + 'px';
-    el.firstChild.textContent = Math.round(distTo(t.x, t.y, t.z)) + ' м';
-    el.style.borderColor = t.type === 'shahed' ? '#ef4444' : t.type === 'cruise' ? '#f59e0b' : '#e879f9';
+    el.firstChild.textContent = Math.round(distTo(t.x, t.y, t.z)) + ' м' + (t.decoy && t.ident ? ' · ложная' : '');
+    el.style.borderColor = t.decoy && t.ident ? '#94a3b8' : t.type === 'shahed' ? '#ef4444' : t.type === 'cruise' ? '#f59e0b' : '#e879f9';
     k++;
   }
   for (; k < tmarks.length; k++) tmarks[k].style.display = 'none';
@@ -3695,7 +3704,7 @@ function drawMinimap() {
   }
   for (const r of rescues) { const [x, y] = w2m(r.mesh.position.x, r.mesh.position.z); mg.fillStyle = r.kind === 'fire' ? '#f87171' : '#ffffff'; mg.fillRect(x - 2, y - 2, 4, 4); }
   for (const u of unitObjs) { const [x, y] = w2m(u.mesh.position.x, u.mesh.position.z); mg.fillStyle = u === control ? '#facc15' : '#22c55e'; mg.beginPath(); mg.arc(x, y, 3.5, 0, 7); mg.fill(); }
-  for (const t of threats) { const [x, y] = w2m(t.x, t.z); mg.fillStyle = '#ef4444'; mg.beginPath(); mg.arc(x, y, 3, 0, 7); mg.fill(); }
+  for (const t of threats) { if (!t.seen) continue; const [x, y] = w2m(t.x, t.z); mg.fillStyle = t.decoy && t.ident ? '#94a3b8' : t.early ? '#fb923c' : '#ef4444'; mg.beginPath(); mg.arc(x, y, 3, 0, 7); mg.fill(); }
   mg.font = 'bold 14px system-ui'; mg.textAlign = 'center';
   DISTRICTS.forEach((d) => { const [x, y] = w2m(d.x, d.z); mg.fillStyle = d.main ? 'rgba(255,255,255,.95)' : 'rgba(255,255,255,.45)'; mg.fillText(d.name, x, y); });
   // где камера
@@ -3869,7 +3878,7 @@ function selectUnit(o) {
   const lvl = o.data.level || 1;
   const desc = [s.desc, `Уровень ${lvl}`, s.dmg ? `Урон ${Math.round(s.dmg * levelMul(o))}` : '', s.range ? `Радиус ${Math.round(rangeOf(o))} м` + (o.data.ry ? ' (на крыше, +15 %)' : '') : '', s.mag ? (o.reload > 0 ? `⏳ перезарядка ${Math.ceil(o.reload)} с` : `Боезапас ${o.ammo}/${s.mag}`) + ` · перезарядка ${s.reload} с` : ''].filter(Boolean).join(' · ') + V5.crewDesc(o);
   const btns = [];
-  if (o.data.type === 'mobile') btns.push(['🎮 Сесть за пулемёт', () => takeControl(o)]);
+  if (o.data.type === 'mobile') btns.push(['🎮 Сесть за пулемёт', () => takeControl(o)], V68.cardBtn(o));
   if (s.dmg) { const opts = prioOptions(o.data.type); if (opts.length > 1) btns.push([`🎯 Цели: ${prioOf(o).name}`, () => { const i = opts.indexOf(prioOf(o)); o.data.prio = opts[(i + 1) % opts.length].id; save(); selectUnit(o); }]); }
   if (s.dmg) btns.push([`⬆️ Улучшить (${upgradeCost(o)} ₴)`, () => { const c = upgradeCost(o); if (state.money < c) return; state.money -= c; o.data.level = lvl + 1; sfx('buy'); save(); selectUnit(o); }, state.money < upgradeCost(o) || lvl >= 5]);
   btns.push(...V5.crewBtns(o));
@@ -4191,7 +4200,7 @@ function startNight() {
   state.phase = 'night';
   spawnPlan = V5.takePlan();
   nightT = 0;
-  nightStats = { kills: 0, hits: 0, destroyed: 0, reward: 0, total: spawnPlan.length, debris: 0, debrisHits: 0 };
+  nightStats = { kills: 0, hits: 0, destroyed: 0, reward: 0, total: spawnPlan.length, debris: 0, debrisHits: 0, decoys: spawnPlan.filter((e) => e.decoy).length, decoysId: 0, wasted: 0 };
   V5.onNightStart();
   banner('⚠️ ВОЗДУШНАЯ ТРЕВОГА! Жители уходят в укрытия', 5);
   airRaidSiren(true); haptic('heavy');
@@ -4228,6 +4237,7 @@ function endNight() {
     `Налоги за день: ${taxes} ₴`,
     `Настроение жителей: ${Math.round(state.mood)}% (влияет на налоги)`,
     energyBalance() < 0 ? '🔌 Не хватает энергии: окна тёмные, ППО стреляет медленнее' : '',
+    ...V68.morningLines(nightStats),
     ...v5lines,
   ], lost ? 'Начать заново' : 'Начать день ' + state.day, lost ? resetGame : () => V5.afterMorning());
   updateHud(); renderShop();
@@ -4344,6 +4354,7 @@ function update(dt, rawDt) {
     if (dive && !t.dived) { t.dived = true; if (t.snd) t.snd.rev = 1.12; }
     t.vy = (t.y - y0) / Math.max(dt, 0.0001);
     if (!t.wp && dTgt <= step + 2) {
+      if (t.decoy) { removeThreat(t); smoke(t.x, t.y, t.z, 6, false, 3); floatText(new THREE.Vector3(t.x, t.y + 8, t.z), '💨 «Гербера» — ложная цель', '#cbd5e1'); continue; }
       const b = t.tgt; removeThreat(t);
       hitBuilding(b, t.dmg, new THREE.Vector3(tx, ty, tz)); continue;
     }
@@ -4355,6 +4366,7 @@ function update(dt, rawDt) {
     t.mesh.position.set(t.x, t.y, t.z);
     tmpA.set(t.x + vx / vl * step, t.y + t.vy * dt, t.z + vz / vl * step); if (step > 0.0001) t.mesh.lookAt(tmpA);
     const ud = t.mesh.userData; if (ud.nav) ud.nav.visible = Math.floor(performance.now() / (t.dived ? 120 : 400)) % 2 === 0;
+    if (ud.ring) ud.ring.visible = !!t.seen;
     if (ud.ring) ud.ring.material.opacity = t.dived ? 0.6 + 0.4 * Math.sin(performance.now() * 0.02) : 0.85;
     t.mesh.rotateZ(-wob * 0.8); // крен в повороте
     if (t.snd) {
@@ -4364,6 +4376,7 @@ function update(dt, rawDt) {
     }
   }
 
+  V68.scan(dt);
   // --- стрельба ППО ---
   for (const u of unitObjs) {
     const s = UNITS[u.data.type];
@@ -4374,6 +4387,7 @@ function update(dt, rawDt) {
     let tgt = null, bd = Infinity;
     for (const t of threats) {
       if (!s.targets.includes(t.type) || !pr.t.includes(t.type)) continue;
+      if (!t.seen || (t.decoy && t.ident)) continue;   // не видим — не стреляем; распознанную «Герберу» не трогаем
       const d = Math.hypot(t.x - up.x, t.z - up.z);
       if (d < rangeOf(u) && d < bd) { bd = d; tgt = t; }
     }
@@ -4391,7 +4405,7 @@ function update(dt, rawDt) {
       sfx(u.data.type === 'gepard' ? 'cannon' : 'shot', tmpA);
       V5.onShot(u, tgt);
       if (V5.gunHits(u)) damageThreat(tgt, s.dmg * levelMul(u), u);
-    } else launchSam(u, tgt, s);
+    } else { launchSam(u, tgt, s); if (tgt.decoy && nightStats) nightStats.wasted = (nightStats.wasted || 0) + 1; }
     // боезапас кончился — перезарядка, в это время установка не стреляет
     if (s.mag && --u.ammo <= 0) { u.reload = s.reload; sfx('reload', up); floatText(new THREE.Vector3(up.x, up.y + 14, up.z), '⏳ Перезарядка ' + s.reload + ' с', '#fbbf24'); }
   }
@@ -4415,7 +4429,7 @@ function update(dt, rawDt) {
   for (const b of buildings) {
     if (b.burning && state.phase === 'night' && b.hp > 0) {
       b.hp = Math.max(0, b.hp - dt * 0.9 * V5.fireMul());
-      if (b.hp <= 0) { if (nightStats) nightStats.destroyed++; state.mood = clamp(state.mood - 3, 0, 100); applyBuildingLook(b); }
+      if (b.hp <= 0) { if (nightStats) nightStats.destroyed++; state.mood = clamp(state.mood - 3, 0, 100); applyBuildingLook(b); dropRoofUnits(b); }
     }
     if (b.fire) {
       b.fire.children.forEach((s, k) => { const f = s.userData.base * (0.75 + Math.random() * 0.5); s.scale.set(f, f * 1.5, f); });
@@ -4882,6 +4896,8 @@ const V5 = (() => {
       for (let i = 0; i < 6 + day / 2; i++) plan.push({ t: len * (0.5 + Math.random() * 0.15), type: 'cruise' });
       for (let i = 0; i < 3 + Math.floor(day / 7); i++) plan.push({ t: len * (0.7 + Math.random() * 0.1), type: 'ballistic' });
     }
+    // v6.8: «Герберы» — ложные цели среди шахедов (со 2-й ночи)
+    if (day >= 2) { const nS = plan.filter((e) => e.type === 'shahed').length, nD = Math.round(nS * Math.min(0.5, 0.2 + day * 0.03)); for (let i = 0; i < nD; i++) plan.push({ t: len * (0.05 + Math.random() * 0.8), type: 'shahed', decoy: true }); }
     const shDirs = pickDirs(mass ? 4 : day < 3 ? 1 : 2, ['n', 'n', 'ne', 'ne', 'e', 'se', 'nw']);
     const crDir = pickDirs(1, ['s', 'se', 'nw', 'w'])[0], baDir = pickDirs(1, ['ne', 'n', 'e'])[0];
     let si = 0;
@@ -5889,6 +5905,128 @@ const V6 = (() => {
 })();
 
 // ============================================================
+//  v6.8 — РЛС и обнаружение целей, «Гербера» (ложные цели),
+//  патруль мобильных групп с ночным прожектором.
+// ============================================================
+const V68 = (() => {
+  const SEE_CITY = 1300, SEE_UNIT = 500, IDENT_UNIT = 280;
+  let acc = 0, firstDecoy = false;
+  // --- обнаружение: без РЛС цель видно поздно ---
+  function scan(dt) {
+    acc += dt; if (acc < 0.25) return; acc = 0;
+    const radars = [], others = [];
+    for (const o of unitObjs) (o.data.type === 'radar' ? radars : others).push(o);
+    for (const t of threats) {
+      let seen = t.seen, ident = t.ident;
+      if (!seen && Math.hypot(t.x - PODIL_C[0], t.z - PODIL_C[1]) < SEE_CITY) seen = true;
+      for (const r of radars) {
+        if (seen && (ident || !t.decoy)) break;
+        const p = r.mesh.position;
+        if (Math.hypot(t.x - p.x, t.z - p.z) < rangeOf(r)) { if (!seen) t.early = true; seen = true; ident = true; }
+      }
+      if (!(seen && (ident || !t.decoy))) for (const o of others) {
+        const p = o.mesh.position, d = Math.hypot(t.x - p.x, t.z - p.z);
+        if (d < SEE_UNIT) seen = true;
+        if (d < IDENT_UNIT) { ident = true; break; }
+      }
+      t.seen = seen;
+      if (ident && !t.ident && t.decoy) {
+        t.ident = true;
+        const rg = t.mesh.userData.ring; if (rg) { rg.material = rg.material.clone(); rg.material.color.set(0x94a3b8); }
+        if (nightStats) nightStats.decoysId = (nightStats.decoysId || 0) + 1;
+        floatText(new THREE.Vector3(t.x, t.y + 14, t.z), '🎭 «Гербера» — ложная', '#cbd5e1');
+        if (!firstDecoy) { firstDecoy = true; try { V5.debug.post('radar', '🎭 Среди шахедов летят «Герберы» — дешёвые ложные цели без боевой части. РЛС их распознаёт, без неё ПВО тратит ракеты впустую.'); } catch (_) {} }
+      }
+    }
+  }
+  // --- прожектор мобильной группы ---
+  let beamGeo = null, beamMat = null;
+  function beam(o) {
+    if (o.beam) return o.beam;
+    if (!beamGeo) {
+      beamGeo = new THREE.ConeGeometry(30, 320, 18, 6, true); beamGeo.rotateX(-Math.PI / 2); beamGeo.translate(0, 0, 160);
+      const pa = beamGeo.attributes.position, col = new Float32Array(pa.count * 3);
+      for (let i = 0; i < pa.count; i++) { const k = Math.pow(1 - pa.getZ(i) / 320, 2.2); col[i * 3] = col[i * 3 + 1] = col[i * 3 + 2] = k; }
+      beamGeo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      beamMat = new THREE.MeshBasicMaterial({ color: 0xfff3c4, transparent: true, opacity: 0.075, vertexColors: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false });
+    }
+    const m = new THREE.Mesh(beamGeo, beamMat); m.renderOrder = 5; m.frustumCulled = false;
+    const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.7, 0.6, 10), new THREE.MeshBasicMaterial({ color: 0xfff7d6 }));
+    lamp.rotation.x = Math.PI / 2; lamp.position.set(0, 1.1, 0.4);
+    const g = new THREE.Group(); g.add(m); g.add(lamp); g.position.y = 1.1;
+    o.mesh.userData.head.add(g); o.beam = g; return g;
+  }
+  // --- патруль по дорогам ---
+  const PATROL_R = 350, SPEED = 8;
+  function nearestNode(x, z) {
+    let best = -1, bd = Infinity;
+    for (const i of carLinked) { const n = nodes[i], d = (n.x - x) ** 2 + (n.z - z) ** 2; if (d < bd) { bd = d; best = i; } }
+    return bd < 160 * 160 ? best : -1;
+  }
+  function nextNode(o) {
+    const u = o.data, cur = o.pn, n = nodes[cur];
+    const opts = n.cnb.filter((j) => j !== o.pprev && nodes[j].inP && Math.hypot(nodes[j].x - u.hx, nodes[j].z - u.hz) < PATROL_R);
+    const pool = opts.length ? opts : n.cnb.filter((j) => nodes[j].inP);
+    if (!pool.length) return -1;
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+  function setPatrol(o, on) {
+    const u = o.data;
+    if (on) {
+      if (u.hx == null) { u.hx = u.x; u.hz = u.z; }
+      const s = nearestNode(u.x, u.z);
+      if (s < 0) { banner('🚓 Рядом нет дороги для патруля', 3); return false; }
+      u.patrol = true; o.pn = s; o.pprev = -1; o.pt = -1;
+    } else {
+      u.patrol = false; o.pt = -1;
+    }
+    return true;
+  }
+  let sweepT = 0;
+  function update(dt) {
+    if (!dt) return;
+    sweepT += dt;
+    const night = nightK > 0.5;
+    for (const o of unitObjs) {
+      const ud = o.mesh.userData;
+      if (ud.spin) ud.head.rotation.y += dt * 1.6;
+      if (o.data.type !== 'mobile') continue;
+      // прожектор: ночью включён, без цели — шарит по небу
+      if (night || o.beam) { const b = beam(o); b.visible = night && o !== control; }
+      const busy = o === control || o.target || threats.some((t) => t.seen && Math.hypot(t.x - o.mesh.position.x, t.z - o.mesh.position.z) < rangeOf(o));
+      if (night && o.beam && !busy) { ud.head.rotation.y = Math.sin(sweepT * 0.45 + o.data.x * 0.01) * 1.4; ud.head.rotation.x = -0.75 - 0.2 * Math.sin(sweepT * 0.7); }
+      // патруль
+      const u = o.data;
+      if (!u.patrol || busy) continue;
+      if (o.pn == null) { if (!setPatrol(o, true)) { u.patrol = false; continue; } }
+      if (o.pt < 0) o.pt = nextNode(o);
+      if (o.pt < 0) continue;
+      const tn = nodes[o.pt], p = o.mesh.position;
+      const dx = tn.x - p.x, dz = tn.z - p.z, d = Math.hypot(dx, dz), st = SPEED * dt;
+      if (d <= st) { p.x = tn.x; p.z = tn.z; o.pprev = o.pn; o.pn = o.pt; o.pt = nextNode(o); }
+      else {
+        p.x += dx / d * st; p.z += dz / d * st;
+        const yaw = Math.atan2(dx, dz); let dy = yaw - o.mesh.rotation.y; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+        o.mesh.rotation.y += dy * Math.min(1, dt * 5);
+      }
+      p.y = terrainH(p.x, p.z) + 0.6;
+      u.x = p.x; u.z = p.z; u.rot = o.mesh.rotation.y;
+      if (o.rr) o.rr.position.set(p.x, p.y + 1, p.z);
+      if (o.rangeMesh) o.rangeMesh.position.set(p.x, 1, p.z);
+    }
+  }
+  function cardBtn(o) {
+    if (o.data.type !== 'mobile') return null;
+    return [o.data.patrol ? '🅿️ Стоять на месте' : '🚓 Патруль', () => { setPatrol(o, !o.data.patrol); save(); selectUnit(o); }];
+  }
+  function morningLines(ns) {
+    if (!ns || !ns.decoys) return [];
+    return [`🎭 «Герберы» (ложные цели): ${ns.decoys}, распознано ${ns.decoysId || 0}` + (ns.wasted ? ` · ракет потрачено впустую: ${ns.wasted}` : '')];
+  }
+  return { scan, update, cardBtn, morningLines, setPatrol };
+})();
+
+// ============================================================
 //  v6.4 — края карты: мир не обрывается.
 //  • рельеф продолжается до горизонта (правый берег — холмы, левый — равнина)
 //  • Днепр уходит за край на север и на юг
@@ -6275,7 +6413,7 @@ function frame(now) {
   updateCamera(rawDt);
   V6.update(rawDt);
   updateSunFog();
-  EDGE.update(rawDt); YARDS.update();
+  EDGE.update(rawDt); YARDS.update(); V68.update(rawDt);
   updateListener();
   updateAmbience(rawDt);
   updateLabels();
@@ -6297,7 +6435,7 @@ updateHud();
 if (state.over) showModal('💥 Подол разрушен', ['Эта партия завершена.'], 'Начать заново', resetGame);
 else if (state.day === 1 && !state.units.length) showModal('🏛️ Вы — мэр Киева', '<p class="lead">Защитите <b>Подол</b> от ночных атак. Район построен по настоящей карте. Днём ставьте ППО и генераторы, ночью сбивайте шахеды и ракеты. Игра идёт, пока стоит хоть один дом.</p><details open><summary>🌞 День и ночь</summary><ul><li>Днём город живёт: люди гуляют, машины ездят. Ставьте ППО и генераторы (магазин слева, его можно свернуть), чините дома.</li><li>Ночью долгая тревога: шахеды, крылатые ракеты и баллистика. Шахед слышно издалека, звук растёт, когда он подлетает.</li><li>Попадания разрушают дома, начинаются пожары. Скорые и пожарные едут сами.</li></ul></details><details><summary>🎮 Управление</summary><ul><li>Карта: ЛКМ или палец двигает, колесо или два пальца приближают, ПКМ поворачивает.</li><li>✈️ или F — свободный полёт. 🚶 или G — прогулка пешком.</li><li>◎ или R — радиусы всех ППО и РЭБ. 🎵 или M — музыка. ⚙ — качество графики.</li><li>Мобильная группа: нажмите на неё → «Сесть за пулемёт», стреляете сами.</li></ul></details><details><summary>🛡 ППО и укрытия</summary><ul><li>У ППО есть боезапас: когда он кончается, установка перезаряжается.</li><li>Шахеды обведены красным кругом. Обломки сбитых целей падают и могут попасть в дома.</li><li>По тревоге жители бегут в метро и подвалы. Укрытия и бригады — вкладка 👥.</li><li>⚡ Подстанции, 💧 водоканал, 🏥 больница и 🌉 мост: попадание бьёт сразу по нескольким районам.</li></ul></details><details><summary>📱 Telegram, повторы, события</summary><ul><li>📱 Telegram (кнопка справа внизу или T): прогноз на ночь, новости и радар. Прогноз иногда ошибается.</li><li>🎬 Утром повтор лучшего сбития, 📸 или P — фото-режим.</li><li>Каждая 7-я ночь — массированная атака с таблицей районов.</li></ul></details>', 'Начать');
 requestAnimationFrame(frame);
-window.__game = { V5, GFX, V6, EDGE, YARDS, startPlacing, pickPlace, onTap: (x, y) => onTap(x, y), dropRoofUnits, scene, roads, trees, renderer, sim: (n, dt) => { for (let i = 0; i < n; i++) update(dt || 0.05, dt || 0.05); }, nightStats: () => nightStats, setWalkMode, fly, lights, wrecks, setShowRanges, setMusic, cars, people, allB, terrainH, buildingMeshes, takeControl: (i) => takeControl(unitObjs[i]), state, cam, fly, aim, buildings, unitObjs, threats, startNight, setFlyMode, hitBuilding, spawnThreat, rescues, nodes,
+window.__game = { V5, GFX, V6, EDGE, YARDS, V68, spawnUnit, PODIL_C, carLinked, startPlacing, pickPlace, onTap: (x, y) => onTap(x, y), dropRoofUnits, scene, roads, trees, renderer, sim: (n, dt) => { for (let i = 0; i < n; i++) update(dt || 0.05, dt || 0.05); }, nightStats: () => nightStats, setWalkMode, fly, lights, wrecks, setShowRanges, setMusic, cars, people, allB, terrainH, buildingMeshes, takeControl: (i) => takeControl(unitObjs[i]), state, cam, fly, aim, buildings, unitObjs, threats, startNight, setFlyMode, hitBuilding, spawnThreat, rescues, nodes,
   placeAt: (type, x, z) => { placing = type; placeAt(new THREE.Vector3(x, 0, z)); placing = null; }, keys, setFiring: (v) => { firing = v; }, skip: (t) => { nightT += t; } };
 })();
 </script>
