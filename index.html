@@ -782,6 +782,114 @@ function roadProfile(pts) {
     const t = smooth(1 - d / RAMP); return lerp(terrainH(x, z) + 0.25, DECK, t);
   });
 }
+
+// ============================================================
+//  v6.6 — высоты мостов и эстакад по всей сети сразу.
+//  Раньше каждая улица считала свой профиль отдельно: на стыках были ступеньки,
+//  мосты обрывались в воздухе, а два моста пересекались на одной высоте.
+//  Теперь: общая сеть узлов (общие точки улиц — один узел), над водой настил строго
+//  на одной высоте, вокруг — плавные пандусы (гармоническая интерполяция по сети),
+//  где один мост проходит над другим — верхний поднят на 8 м, под эстакадой — не ниже 6,5 м.
+// ============================================================
+function solveRoadHeights(roads) {
+  const DECK_HI = DECK + 8, CLEAR = 6.5, PLAT = 14, RMP = 95;
+  const key = (x, z) => Math.round(x * 2) + ',' + Math.round(z * 2);
+  const N = [], at = new Map();
+  const nid = (x, z) => { const k = key(x, z); let i = at.get(k); if (i === undefined) { i = N.length; at.set(k, i); N.push({ x, z, nb: [], roads: new Set() }); } return i; };
+  for (const r of roads) {
+    r.nid = r.dpts.map(([x, z]) => nid(x, z));
+    r.nid.forEach((i, k) => { N[i].roads.add(r); if (k) { const j = r.nid[k - 1]; if (i !== j && !N[i].nb.some((e) => e[0] === j)) { const L = Math.hypot(N[i].x - N[j].x, N[i].z - N[j].z) || 0.1; N[i].nb.push([j, L]); N[j].nb.push([i, L]); } } });
+  }
+  const n = N.length;
+  const wet = N.map((q) => inWater(q.x, q.z) && Math.min(polyDist(DNIPRO, q.x, q.z), polyDist(HARBOR_P, q.x, q.z)) > 3);
+  if (!wet.some(Boolean)) { for (const r of roads) r.ysPre = null; return; }
+  // расстояние по сети до ближайшего узла над водой (Дейкстра)
+  function dijkstra(src, maxD, blocked) {
+    const d = new Float64Array(n).fill(Infinity), heap = [];
+    const push = (i, v) => { heap.push([v, i]); let c = heap.length - 1; while (c > 0) { const p = (c - 1) >> 1; if (heap[p][0] <= heap[c][0]) break; [heap[p], heap[c]] = [heap[c], heap[p]]; c = p; } };
+    const pop = () => { const top = heap[0], last = heap.pop(); if (heap.length) { heap[0] = last; let c = 0; for (;;) { const l = c * 2 + 1, rr = l + 1; let m = c; if (l < heap.length && heap[l][0] < heap[m][0]) m = l; if (rr < heap.length && heap[rr][0] < heap[m][0]) m = rr; if (m === c) break; [heap[m], heap[c]] = [heap[c], heap[m]]; c = m; } } return top; };
+    for (const i of src) { d[i] = 0; push(i, 0); }
+    while (heap.length) { const [v, i] = pop(); if (v > d[i] || v > maxD) continue; for (const [j, L] of N[i].nb) { if (blocked && blocked[j]) continue; const w = v + L; if (w < d[j]) { d[j] = w; push(j, w); } } }
+    return d;
+  }
+  const ground = N.map((q) => roadY(q.x, q.z));
+  const fixed = new Float64Array(n).fill(NaN), free = new Uint8Array(n);
+  const dW = dijkstra(N.map((_, i) => i).filter((i) => wet[i]), RMP + 5);
+  // пересечения отрезков разных улиц без общего узла
+  const segs = [];
+  for (const r of roads) for (let k = 0; k < r.nid.length - 1; k++) { const a = r.nid[k], b = r.nid[k + 1]; if (a !== b) segs.push([r, a, b]); }
+  const cell = new Map(), CS = 40;
+  segs.forEach((sg, si) => { const A = N[sg[1]], B = N[sg[2]]; for (let i = Math.floor(Math.min(A.x, B.x) / CS); i <= Math.floor(Math.max(A.x, B.x) / CS); i++) for (let j = Math.floor(Math.min(A.z, B.z) / CS); j <= Math.floor(Math.max(A.z, B.z) / CS); j++) { const k = i + ',' + j; if (!cell.has(k)) cell.set(k, []); cell.get(k).push(si); } });
+  function crossings(filter) {
+    const out = [], seen = new Set();
+    for (const list of cell.values()) for (let u = 0; u < list.length; u++) for (let v = u + 1; v < list.length; v++) {
+      const s1 = segs[list[u]], s2 = segs[list[v]]; if (s1[0] === s2[0]) continue;
+      const pk = list[u] < list[v] ? list[u] + '|' + list[v] : list[v] + '|' + list[u]; if (seen.has(pk)) continue; seen.add(pk);
+      if (s1[1] === s2[1] || s1[1] === s2[2] || s1[2] === s2[1] || s1[2] === s2[2]) continue;
+      if (!filter(s1, s2)) continue;
+      const A = N[s1[1]], B = N[s1[2]], C = N[s2[1]], Dd = N[s2[2]];
+      const den = (B.x - A.x) * (Dd.z - C.z) - (B.z - A.z) * (Dd.x - C.x); if (Math.abs(den) < 1e-9) continue;
+      const t = ((C.x - A.x) * (Dd.z - C.z) - (C.z - A.z) * (Dd.x - C.x)) / den, w = ((C.x - A.x) * (B.z - A.z) - (C.z - A.z) * (B.x - A.x)) / den;
+      if (t <= 0.02 || t >= 0.98 || w <= 0.02 || w >= 0.98) continue;
+      // общий узел совсем рядом — это перекрёсток, а не путепровод
+      const px = A.x + (B.x - A.x) * t, pz = A.z + (B.z - A.z) * t;
+      if (s1[0].nid.some((i) => N[i].roads.has(s2[0]) && Math.hypot(N[i].x - px, N[i].z - pz) < 15)) continue;
+      out.push({ s1, s2, t, w });
+    }
+    return out;
+  }
+  const RANK = { primary: 4, secondary: 3, tertiary: 2, primary_link: 1.5, secondary_link: 1.2, tertiary_link: 1, residential: 0.5 };
+  const roadWet = (r) => r.nid.filter((i) => wet[i]).length;
+  // 1) мост над мостом: верхний поднимаем
+  const upper = [];
+  for (const c of crossings((a, b) => dW[a[1]] < RMP && dW[b[1]] < RMP)) {
+    let [hi, lo] = [c.s1, c.s2];
+    const ra = RANK[hi[0].type] || 0, rb = RANK[lo[0].type] || 0;
+    if (rb > ra || (rb === ra && roadWet(lo[0]) < roadWet(hi[0]))) [hi, lo] = [lo, hi];
+    upper.push({ hi, lo, y: DECK_HI });
+  }
+  function applyUpper(list) {
+    for (const u of list) {
+      const loNodes = new Uint8Array(n); for (const i of u.lo[0].nid) loNodes[i] = 1;
+      const d = dijkstra([u.hi[1], u.hi[2]], 320, loNodes);
+      for (let i = 0; i < n; i++) { if (d[i] < 40) fixed[i] = Math.max(isNaN(fixed[i]) ? -1 : fixed[i], u.y); else if (d[i] < 300 && isNaN(fixed[i])) free[i] = 1; }
+    }
+  }
+  applyUpper(upper);
+  const H = new Float64Array(n);
+  function solve() {
+    for (let i = 0; i < n; i++) {
+      if (!isNaN(fixed[i])) { H[i] = fixed[i]; continue; }
+      if (free[i]) { H[i] = Math.max(ground[i], wet[i] ? DECK : lerp(ground[i], DECK, smooth(clamp(1 - dW[i] / RMP, 0, 1)))); continue; }
+      if (wet[i] || dW[i] < PLAT) H[i] = DECK; else if (dW[i] >= RMP) H[i] = ground[i]; else H[i] = lerp(ground[i], DECK, smooth(clamp(1 - (dW[i] - PLAT) / (RMP - PLAT), 0, 1)));
+    }
+    const isFree = (i) => isNaN(fixed[i]) && (free[i] || (!wet[i] && dW[i] >= PLAT && dW[i] < RMP));
+    // гармоническое сглаживание: каждый свободный узел — среднее соседей (пандусы без изломов и ступенек)
+    for (let it = 0; it < 400; it++) for (let i = 0; i < n; i++) {
+      if (!isFree(i) || N[i].nb.length < 2) continue;
+      let sw = 0, sh = 0; for (const [j, L] of N[i].nb) { const w = 1 / L; sw += w; sh += H[j] * w; }
+      H[i] = Math.max(ground[i], sh / sw);
+    }
+  }
+  solve();
+  // 2) эстакада над обычной улицей — не ниже 6,5 м над ней
+  for (let pass = 0; pass < 2; pass++) {
+    const add = [];
+    for (const c of crossings((a, b) => (H[a[1]] - ground[a[1]] > 0.5) !== (H[b[1]] - ground[b[1]] > 0.5) || (H[a[1]] - ground[a[1]] > 0.5 && H[b[1]] - ground[b[1]] > 0.5))) {
+      const hA = lerp(H[c.s1[1]], H[c.s1[2]], c.t), hB = lerp(H[c.s2[1]], H[c.s2[2]], c.w);
+      if (Math.abs(hA - hB) >= CLEAR - 0.3) continue;
+      let [hi, lo, y] = hA >= hB ? [c.s1, c.s2, hB + CLEAR] : [c.s2, c.s1, hA + CLEAR];
+      add.push({ hi, lo, y });
+    }
+    if (!add.length) break;
+    applyUpper(add); solve();
+  }
+  for (const r of roads) {
+    const ys = r.nid.map((i) => H[i] - ground[i] > 0.05 ? H[i] : null);
+    r.ysPre = ys.some((y) => y != null) ? ys : null;
+  }
+  window.__bridgeDbg = { upper: upper.length, nodes: n };
+}
 // PBR-текстуры (процедурные, см. 08_План_редизайна/текстуры_PBR): цвет + нормали
 const PBR_CACHE = {};
 function pbrTex(name, srgb) {
@@ -901,9 +1009,10 @@ function ribbon(pts, w, color, yOff) {
   const JN = new Map(), jk = (x, z) => Math.round(x * 2) + ',' + Math.round(z * 2);
   for (const r of roads) r.pts.forEach(([x, z], i) => { const k = jk(x, z); let j = JN.get(k); if (!j) JN.set(k, j = { x, z, n: 0, end: false, rs: [] }); j.n++; j.rs.push(r); if (i === 0 || i === r.pts.length - 1) j.end = true; });
   for (const r of roads) { r.dpts = densify(r.pts, 6); addRoadSegs(r); } // сначала вся сетка улиц (нужна бордюрам и проверкам)
+  solveRoadHeights(roads);
   for (const r of roads) {
     const pts = r.dpts;
-    const ys = roadProfile(pts);
+    const ys = r.ysPre;
     r.ys = ys;
     // ширина по месту: асфальт и тротуар не заходят под дома (OSM-ширина улиц приблизительная)
     if (!ys) {
@@ -1004,7 +1113,7 @@ function ribbon(pts, w, color, yOff) {
     const o = w / 2 + 0.4;
     quad([a[0] - nx * o, ya - 2.2, a[1] - nz * o], [b[0] - nx * o, yb - 2.2, b[1] - nz * o], [b[0] + nx * o, yb - 2.2, b[1] + nz * o], [a[0] + nx * o, ya - 2.2, a[1] + nz * o], cB);
     acc += L;
-    if (acc > 42 && inWater(a[0], a[1])) { acc = 0; piers.push([a[0], a[1], ya, w, Math.atan2(dz, dx)]); }
+    if (acc > 42 && (inWater(a[0], a[1]) || ya - roadY(a[0], a[1]) > 4.5)) { acc = 0; piers.push([a[0], a[1], ya, w, Math.atan2(dz, dx)]); }
   }
   const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(cl, 3)); g.computeVertexNormals();
   const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })); m.castShadow = m.receiveShadow = true; scene.add(m);
