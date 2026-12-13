@@ -689,7 +689,7 @@ function terrainH(x, z) {
   geo.translate(300, 0, 100);
   const pos = geo.attributes.position;
   const col = [];
-  const cPave = new THREE.Color(0x77736b), cGreen = new THREE.Color(0x46652f), cGreen2 = new THREE.Color(0x5b7a3c), cTop = new THREE.Color(0x6e7466),
+  const cPave = new THREE.Color(0x77736b), cGreen = new THREE.Color(0x46652f), cGreen2 = new THREE.Color(0x5b7a3c), cTop = new THREE.Color(0x5a7543),
     cSand = new THREE.Color(0xc2b083), cIsl = new THREE.Color(0x4f6e3a), cPlain = new THREE.Color(0x6a6c62), cBed = new THREE.Color(0x24404f);
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), z = pos.getZ(i);
@@ -804,8 +804,50 @@ function solveRoadHeights(roads) {
     r.nid.forEach((i, k) => { N[i].roads.add(r); if (k) { const j = r.nid[k - 1]; if (i !== j && !N[i].nb.some((e) => e[0] === j)) { const L = Math.hypot(N[i].x - N[j].x, N[i].z - N[j].z) || 0.1; N[i].nb.push([j, L]); N[j].nb.push([i, L]); } } });
   }
   const n = N.length;
-  const wet = N.map((q) => inWater(q.x, q.z) && Math.min(polyDist(DNIPRO, q.x, q.z), polyDist(HARBOR_P, q.x, q.z)) > 3);
+  const wet0 = N.map((q) => inWater(q.x, q.z) && Math.min(polyDist(DNIPRO, q.x, q.z), polyDist(HARBOR_P, q.x, q.z)) > 3);
+  const wet = new Uint8Array(n), runL = new Float32Array(n);
+  for (const r of roads) {           // набережная, чуть задевающая воду в данных, — не мост
+    let st = -1;
+    for (let k = 0; k <= r.nid.length; k++) {
+      if (k < r.nid.length && wet0[r.nid[k]]) { if (st < 0) st = k; continue; }
+      if (st >= 0) { const A = r.dpts[Math.max(0, st - 1)], B = r.dpts[Math.min(r.dpts.length - 1, k)], L = Math.hypot(A[0] - B[0], A[1] - B[1]);
+        // мост — вода с обеих сторон; если с одной стороны берег, это набережная по кромке воды (неточный контур в данных)
+        let both = 0; for (let q = st; q < k; q++) { const P0 = r.dpts[Math.max(0, q - 1)], P1 = r.dpts[Math.min(r.dpts.length - 1, q + 1)], ll = Math.hypot(P1[0] - P0[0], P1[1] - P0[1]) || 1, nx = -(P1[1] - P0[1]) / ll, nz = (P1[0] - P0[0]) / ll, o = r.w / 2 + 18, x = r.dpts[q][0], z = r.dpts[q][1];
+          if (inWater(x + nx * o, z + nz * o) && inWater(x - nx * o, z - nz * o)) both++; }
+        if (L >= 25 && both >= (k - st) * 0.6) for (let q = st; q < k; q++) { wet[r.nid[q]] = 1; runL[r.nid[q]] = Math.max(runL[r.nid[q]], L); } }
+      st = -1;
+    }
+  }
   if (!wet.some(Boolean)) { for (const r of roads) r.ysPre = null; return; }
+  // какие улицы — мост и его продолжения (по ним идут пандусы); боковые улицы остаются на земле
+  const B = new Set(roads.filter((r) => r.nid.some((i) => wet[i])));
+  const dirAt = (r, end) => { const P = r.dpts, m = P.length; const [a, b] = end ? [P[m - 1], P[Math.max(0, m - 4)]] : [P[0], P[Math.min(m - 1, 3)]]; const L = Math.hypot(a[0] - b[0], a[1] - b[1]) || 1; return [(a[0] - b[0]) / L, (a[1] - b[1]) / L]; };
+  const rlen = (r) => { let L = 0; for (let k = 1; k < r.dpts.length; k++) L += Math.hypot(r.dpts[k][0] - r.dpts[k - 1][0], r.dpts[k][1] - r.dpts[k - 1][1]); return L; };
+  for (let round = 0; round < 3; round++) {
+    const add = [];
+    for (const r of B) for (const end of [0, 1]) {
+      const ni = r.nid[end ? r.nid.length - 1 : 0]; if (wet[ni]) continue;
+      const [dx, dz] = dirAt(r, end); let best = null, bc = Math.cos(1.05);
+      for (const o of N[ni].roads) {
+        if (o === r || B.has(o) || o.type === 'pedestrian' || o.type === 'footway') continue;
+        const k = o.nid.indexOf(ni);
+        for (const [kk, sgn] of [[k + 1, 1], [k - 1, -1]]) { if (kk < 0 || kk >= o.nid.length) continue; const q = N[o.nid[Math.min(o.nid.length - 1, Math.max(0, k + sgn * 3))]]; const L = Math.hypot(q.x - N[ni].x, q.z - N[ni].z) || 1; const c = (dx * (q.x - N[ni].x) + dz * (q.z - N[ni].z)) / L; if (c > bc) { bc = c; best = o; } }
+      }
+      if (best && (round === 0 || rlen(r) < RMP)) add.push(best);
+    }
+    if (!add.length) break; for (const o of add) B.add(o);
+  }
+  const inB = new Uint8Array(n); for (const r of B) for (const i of r.nid) inB[i] = 1;
+  // конец моста, упирающийся в улицу без продолжения (Гаванский мост у набережной): там мост опускается к земле
+  const anchors = [];
+  for (const r of B) for (const end of [0, 1]) {
+    const ni = r.nid[end ? r.nid.length - 1 : 0];
+    if (wet[ni]) continue;
+    const cont = [...N[ni].roads].some((o) => o !== r && B.has(o));
+    const side = [...N[ni].roads].some((o) => o !== r && !B.has(o));
+    if (!cont && side) anchors.push(ni);
+  }
+  const bOnly = new Uint8Array(n); for (let i = 0; i < n; i++) bOnly[i] = inB[i] ? 0 : 1;   // Дейкстра идёт только по мостовым улицам
   // расстояние по сети до ближайшего узла над водой (Дейкстра)
   function dijkstra(src, maxD, blocked) {
     const d = new Float64Array(n).fill(Infinity), heap = [];
@@ -817,7 +859,16 @@ function solveRoadHeights(roads) {
   }
   const ground = N.map((q) => roadY(q.x, q.z));
   const fixed = new Float64Array(n).fill(NaN), free = new Uint8Array(n);
-  const dW = dijkstra(N.map((_, i) => i).filter((i) => wet[i]), RMP + 5);
+  // большая переправа (Днепр) — настил 11 м и длинные пандусы; короткая (устье гавани) — 6,5 м и пандусы короче
+  const DECK_S = 6.5, RMP_S = 60, LONG = 150;
+  const dL = dijkstra(N.map((_, i) => i).filter((i) => wet[i] && runL[i] >= LONG), RMP + 5, bOnly);
+  const dS = dijkstra(N.map((_, i) => i).filter((i) => wet[i] && runL[i] < LONG), RMP_S + 5, bOnly);
+  const dW = N.map((_, i) => Math.min(dL[i], dS[i] * RMP / RMP_S));      // «расстояние» в долях пандуса
+  const rampH = (i, d, deck, rmp) => d < PLAT ? deck : d >= rmp ? ground[i] : lerp(ground[i], deck, smooth(clamp(1 - (d - PLAT) / (rmp - PLAT), 0, 1)));
+  const RMP_A = 110, dA = anchors.length ? dijkstra(anchors, RMP_A + 5, bOnly) : new Float64Array(n).fill(Infinity);
+  const anchorK = (i) => dA[i] >= RMP_A ? 1 : smooth(clamp(dA[i] / RMP_A, 0, 1));
+  const baseH0 = (i) => Math.max(ground[i], rampH(i, dL[i], DECK, RMP), rampH(i, dS[i], DECK_S, RMP_S));
+  const baseH = (i) => { const h = baseH0(i); return ground[i] + (h - ground[i]) * anchorK(i); };
   // пересечения отрезков разных улиц без общего узла
   const segs = [];
   for (const r of roads) for (let k = 0; k < r.nid.length - 1; k++) { const a = r.nid[k], b = r.nid[k + 1]; if (a !== b) segs.push([r, a, b]); }
@@ -853,7 +904,7 @@ function solveRoadHeights(roads) {
   }
   function applyUpper(list) {
     for (const u of list) {
-      const loNodes = new Uint8Array(n); for (const i of u.lo[0].nid) loNodes[i] = 1;
+      const loNodes = new Uint8Array(n); for (let i = 0; i < n; i++) loNodes[i] = bOnly[i]; for (const i of u.lo[0].nid) loNodes[i] = 1;
       const d = dijkstra([u.hi[1], u.hi[2]], 320, loNodes);
       for (let i = 0; i < n; i++) { if (d[i] < 40) fixed[i] = Math.max(isNaN(fixed[i]) ? -1 : fixed[i], u.y); else if (d[i] < 300 && isNaN(fixed[i])) free[i] = 1; }
     }
@@ -863,10 +914,11 @@ function solveRoadHeights(roads) {
   function solve() {
     for (let i = 0; i < n; i++) {
       if (!isNaN(fixed[i])) { H[i] = fixed[i]; continue; }
-      if (free[i]) { H[i] = Math.max(ground[i], wet[i] ? DECK : lerp(ground[i], DECK, smooth(clamp(1 - dW[i] / RMP, 0, 1)))); continue; }
-      if (wet[i] || dW[i] < PLAT) H[i] = DECK; else if (dW[i] >= RMP) H[i] = ground[i]; else H[i] = lerp(ground[i], DECK, smooth(clamp(1 - (dW[i] - PLAT) / (RMP - PLAT), 0, 1)));
+      if (!inB[i] && !free[i]) { H[i] = ground[i]; continue; }
+      if (free[i]) { H[i] = Math.max(ground[i], wet[i] ? (runL[i] >= LONG ? DECK : DECK_S) : lerp(ground[i], DECK, smooth(clamp(1 - dW[i] / RMP, 0, 1)))); continue; }
+      H[i] = wet[i] ? ground[i] + ((runL[i] >= LONG ? DECK : DECK_S) - ground[i]) * anchorK(i) : baseH(i);
     }
-    const isFree = (i) => isNaN(fixed[i]) && (free[i] || (!wet[i] && dW[i] >= PLAT && dW[i] < RMP));
+    const isFree = (i) => isNaN(fixed[i]) && dA[i] > 0.01 && (free[i] || (inB[i] && ((!wet[i] && dW[i] >= PLAT && dW[i] < RMP) || dA[i] < RMP_A)));
     // гармоническое сглаживание: каждый свободный узел — среднее соседей (пандусы без изломов и ступенек)
     for (let it = 0; it < 400; it++) for (let i = 0; i < n; i++) {
       if (!isFree(i) || N[i].nb.length < 2) continue;
@@ -890,8 +942,22 @@ function solveRoadHeights(roads) {
   for (const r of roads) {
     const ys = r.nid.map((i) => H[i] - ground[i] > 0.05 ? H[i] : null);
     r.ysPre = ys.some((y) => y != null) ? ys : null;
+    if (r.ysPre && !B.has(r) && !r.nid.some((i) => !isNaN(fixed[i]) || free[i])) r.ysPre = null;
   }
-  window.__bridgeDbg = { upper: upper.length, nodes: n };
+  let cuts = 0;
+  for (const r of roads) {
+    if (B.has(r) && r.ysPre) continue;
+    const skip = new Set();
+    r.nid.forEach((i, k) => {
+      if (H[i] - ground[i] < 0.6) return;
+      if (k > 0 && k < r.nid.length - 1 && H[i] - ground[i] >= 6) return;   // высокий мост: улица проходит под ним
+      let wB = 8; for (const o of N[i].roads) if (o !== r && o.ysPre) wB = Math.max(wB, o.w);
+      const R = wB / 2 + 3.5;
+      for (let q = 0; q < r.dpts.length; q++) if (Math.hypot(r.dpts[q][0] - N[i].x, r.dpts[q][1] - N[i].z) < R) skip.add(q);
+    });
+    if (skip.size) { r.skip = skip; if (r.ysPre) r.ysPre = r.ysPre.map((y, k) => skip.has(k) ? null : y); cuts++; }
+  }
+  window.__bridgeDbg = { upper: upper.length, nodes: n, bridgeRoads: B.size, cuts, wet: wet.reduce((a, b) => a + b, 0) };
 }
 // PBR-текстуры (процедурные, см. 08_План_редизайна/текстуры_PBR): цвет + нормали
 const PBR_CACHE = {};
@@ -1036,11 +1102,11 @@ function ribbon(pts, w, color, yOff) {
     const ped = r.type === 'pedestrian' || r.type === 'living_street';
     // слои с настоящим зазором по высоте (без мерцания): тротуар 0, асфальт +0.08…0.12, разметка +0.2
     // куски улицы, которые идут сквозь дом (проходы и арки в данных OSM), не рисуем — асфальт не торчит из-под стен
-    const inB = ys ? null : pts.map(([x, z]) => inFootprint(x, z));
+    const inB = ys ? (r.skip ? pts.map((_, i) => r.skip.has(i)) : null) : pts.map(([x, z], i) => inFootprint(x, z) || (r.skip && r.skip.has(i)));
     const runs = []; { let st = 0; for (let i = 0; i <= pts.length; i++) { if (i === pts.length || (inB && inB[i])) { if (i - st >= 2) runs.push([st, i]); st = i + 1; } } }
     for (const [i0, i1] of runs) {
       const sl = (arr) => arr ? arr.slice(i0, i1) : arr, P2 = pts.slice(i0, i1), Y2 = sl(ys);
-      if (!ped) ribbonInto(sa, sc, P2, r.w + 4, cWalk, 0, Y2, suv, US_WALK, sl(r.sL), sl(r.sR)); // тротуары (плитка)
+      if (!ped) ribbonInto(sa, sc, P2, Y2 ? r.w + 1.6 : r.w + 4, cWalk, 0, Y2, suv, US_WALK, Y2 ? null : sl(r.sL), Y2 ? null : sl(r.sR)); // тротуары (плитка); на мосту — узкая полоса у перил
       if (!ped && !Y2 && r.aL) for (const side of [1, -1]) {         // бордюр по краю асфальта
         const A = sl(side > 0 ? r.aL : r.aR), n2 = P2.length, ok = [];
         for (let i = 0; i < n2; i++) {
@@ -1071,6 +1137,8 @@ function ribbon(pts, w, color, yOff) {
   }
   for (const j of JN.values()) {
     if (j.n < 2 && !j.end) continue;
+    if (j.n < 2 && roadsAt(j.x, j.z, 3).length > 1) continue;    // конец улицы у другой дороги — без круглой «капсулы»
+    if (j.rs.some((r) => r.skip && r.dpts.some((q, i) => r.skip.has(i) && Math.abs(q[0] - j.x) < 0.6 && Math.abs(q[1] - j.z) < 0.6))) continue;
     let wM = 0, wS = 0, best = null;
     for (const r of j.rs) { const ped = r.type === 'pedestrian' || r.type === 'living_street'; if (r.w > wM) { wM = r.w; best = r; } if (!ped) wS = Math.max(wS, r.w); }
     let y = null; if (best && best.ys) { const i = best.dpts.findIndex(([x, z]) => Math.abs(x - j.x) < 0.6 && Math.abs(z - j.z) < 0.6); if (i >= 0 && best.ys[i] != null) y = best.ys[i]; }
@@ -6276,7 +6344,16 @@ const EDGE = (() => {
       if (rd < 120 && rd > 0) c.lerp(cBank, 0.6);
       col.push(c.r, c.g, c.b);
     }
-    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); geo.computeVertexNormals();
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    // клетки внутри детальной земли выкидываем целиком: при шаге 200 м они пробивали склоны гор серыми плитами
+    { const ix = geo.index.array, keep = [];
+      for (let t = 0; t < ix.length; t += 3) {
+        const cx = (pos.getX(ix[t]) + pos.getX(ix[t + 1]) + pos.getX(ix[t + 2])) / 3, cz = (pos.getZ(ix[t]) + pos.getZ(ix[t + 1]) + pos.getZ(ix[t + 2])) / 3;
+        if (cx > -2400 && cx < 3000 && cz > -2400 && cz < 2600) continue;
+        keep.push(ix[t], ix[t + 1], ix[t + 2]);
+      }
+      geo.setIndex(keep); }
+    geo.computeVertexNormals();
     const m = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true })); scene.add(m);
     // высота дальнего рельефа (для домов за краем)
     var farH = (x, z) => {
@@ -6312,11 +6389,12 @@ const EDGE = (() => {
       c.pos.push(ax, y0, az, bx, y0, bz, bx, y1, bz, ax, y1, az);
       const uw = L / 3.4 / 8, vh = floors / 16;            // 8 окон по ширине и 16 этажей на текстуру
       c.uv.push(0, 0, uw, 0, uw, vh, 0, vh);
-      for (let q = 0; q < 4; q++) c.col.push(tint.r, tint.g, tint.b);
+      const sh = [1, 0.8, 0.93, 0.72][e];                 // стороны разной освещённости — объём, а не плоские коробки
+      for (let q = 0; q < 4; q++) c.col.push(tint.r * sh, tint.g * sh, tint.b * sh);
       c.idx.push(o, o + 1, o + 2, o, o + 2, o + 3);
     }
     const o = c.pos.length / 3;
-    for (const [px, pz] of P) { c.pos.push(px, y1, pz); c.uv.push(0.02, 0.02); c.col.push(tint.r, tint.g, tint.b); }
+    for (const [px, pz] of P) { c.pos.push(px, y1, pz); c.uv.push(0.02, 0.02); c.col.push(tint.r * 0.62, tint.g * 0.62, tint.b * 0.62); }
     c.idx.push(o, o + 2, o + 1, o, o + 3, o + 2);
   }
   const tint = new THREE.Color();
@@ -6340,6 +6418,17 @@ const EDGE = (() => {
     if (isIn) INNER.set(gu + ',' + gv, [x, z, kind]);
     tint.setHex(TINTS[Math.floor(hsh(gu, gv * 3) * TINTS.length)]);
     const a = ANG + (hsh(gv, gu) < 0.2 ? Math.PI / 2 : 0);
+    if (isIn) {                     // рядом с игровой зоной — спокойные кварталы: панельки 5–9 эт. и зелёные дворы, без башен
+      const near = polyDist(PODIL, x, z) < 450;
+      if (kind < 0.45) {
+        const fl = near ? 5 : 9;
+        addBlock(x - sa * -30, z + ca * -30, 76, 12, fl * 3.1, ANG, tint);
+        addBlock(x - sa * 28, z + ca * 28, 76, 12, fl * 3.1, ANG, tint); nB += 2;
+      } else if (kind < 0.85) {
+        for (const dv of [-30, 30]) { addBlock(x - sa * dv, z + ca * dv, 58, 12, 5 * 3.1, ANG, tint); nB++; }
+      }
+      continue;
+    }
     if (kind < 0.4) {               // две длинные панельки и двор между ними
       const fl = 9 + Math.floor(hsh(gu, gv + 9) * 8);
       addBlock(x + ca * 0 - sa * -30, z + sa * 0 + ca * -30, 80, 13, fl * 3.1, ANG, tint);
@@ -6367,13 +6456,20 @@ const EDGE = (() => {
     }
     if (pos.length) {
       const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
-      scene.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: 0x45484b, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 })));
+      scene.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: 0x3a3d40, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 })));
+    }
+    { // газоны дворов и тротуары вокруг квартала
+      const gp = [], gi = [], gc = [], cG = new THREE.Color(0x4f6b37), cG2 = new THREE.Color(0x5d7a40), cS = new THREE.Color(0x8a877f), cc = new THREE.Color();
+      const rect = (x, z, w, d, y, col) => { const o = gp.length / 3; for (const [u, v] of [[-w / 2, -d / 2], [w / 2, -d / 2], [w / 2, d / 2], [-w / 2, d / 2]]) { const px = x + ca * u - sa * v, pz = z + sa * u + ca * v; gp.push(px, terrainH(px, pz) + y, pz); gc.push(col.r, col.g, col.b); } gi.push(o, o + 2, o + 1, o, o + 3, o + 2); };
+      for (const [x, z] of INNER.values()) { rect(x, z, BW - 12, BD - 12, 0.16, cS); rect(x, z, BW - 18, BD - 18, 0.2, cc.copy(cG).lerp(cG2, hsh(x, z))); }
+      if (gp.length) { const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(gp, 3)); geo.setAttribute('color', new THREE.Float32BufferAttribute(gc, 3)); geo.setIndex(gi); geo.computeVertexNormals();
+        scene.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }))); }
     }
     // деревья: дворы между домами
     const T = [];
     for (const [x, z, kind] of INNER.values()) {
-      if (kind >= 0.9) { for (let k = 0; k < 18; k++) T.push([x + (hsh(x + k, z) - 0.5) * 95, z + (hsh(z, x + k) - 0.5) * 80]); continue; }
-      for (let k = 0; k < 9; k++) { const u = (hsh(x * 0.3 + k, z) - 0.5) * 100, v = (kind >= 0.7 ? (k % 2 ? 16 : -16) : 0) + (hsh(z * 0.3, x + k) - 0.5) * (kind >= 0.7 ? 6 : 16); T.push([x + ca * u - sa * v, z + sa * u + ca * v]); }
+      if (kind >= 0.85) { for (let k = 0; k < 18; k++) T.push([x + (hsh(x + k, z) - 0.5) * 95, z + (hsh(z, x + k) - 0.5) * 80]); continue; }
+      for (let k = 0; k < 9; k++) { const u = (hsh(x * 0.3 + k, z) - 0.5) * 100, v = (kind >= 0.45 ? (k % 2 ? 15 : -15) : 0) + (hsh(z * 0.3, x + k) - 0.5) * (kind >= 0.45 ? 6 : 16); T.push([x + ca * u - sa * v, z + sa * u + ca * v]); }
       for (let k = 0; k < 4; k++) { const u = (hsh(k, x) - 0.5) * 100, v = (hsh(z, k) > 0.5 ? 1 : -1) * 44; T.push([x + ca * u - sa * v, z + sa * u + ca * v]); }
     }
     if (T.length) {
